@@ -6,7 +6,7 @@ const API = ((import.meta.env.PUBLIC_API_URL || import.meta.env.VITE_API_BASE_UR
 type AgentDashboard = {
   agent: { id: string; name: string; unique_agent_id?: string; community?: string; lga?: string; state?: string };
   summary: { farmers: number; plots: number; tasks: number; applications:number; claimed_area_ha: number };
-  farmer_applications: Array<{ id:string; status:string; profile:{name:string;phone:string;crop:string;otherCrop?:string;claimedAreaHa:number;village:string;ward:string;clan:string;autonomousCommunity:string;language:string}; postcode?:string|null; postcode_result?:unknown; created_at:string }>; 
+  farmer_applications: Array<{ id:string; status:string; profile:{name:string;phone:string;crop:string;otherCrop?:string;claimedAreaHa:number;village:string;ward:string;clan:string;autonomousCommunity:string;language:string}; postcode?:string|null; postcode_result?:unknown; created_at:string }>;
   farmers: Array<{ id: string; name: string; phone?: string; community?: string; plot_count: number }>;
   plots: Array<{ id: string; farmer_id: string; farmer_name: string; crop: string; claimed_area_ha: number; community?: string; profile?:any; latest_job_id?: string; latest_job_status?: string; review_flags: unknown[] }>;
   tasks: Array<{ id: string; title: string; detail?: string; time?: string; done?: boolean }>;
