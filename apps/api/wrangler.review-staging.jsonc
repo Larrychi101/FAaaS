@@ -22,7 +22,7 @@
   "d1_databases": [{
     "binding": "DB",
     "database_name": "faaas-review-staging",
-    "database_id": "REQUIRES_NEW_EMPTY_STAGING_DATABASE_ID",
+    "database_id": "8e96f96e-f444-4d89-87cd-9c9bd0b95307",
     "migrations_dir": "migrations"
   }],
   "r2_buckets": [{ "binding": "ASSETS", "bucket_name": "faaas-review-staging" }],
