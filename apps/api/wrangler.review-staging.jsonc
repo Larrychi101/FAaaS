@@ -26,7 +26,7 @@
     "migrations_dir": "migrations"
   }],
   "r2_buckets": [{ "binding": "ASSETS", "bucket_name": "faaas-review-staging" }],
-  "kv_namespaces": [{ "binding": "CONFIG", "id": "REQUIRES_STAGING_KV_NAMESPACE_ID" }],
+  "kv_namespaces": [{ "binding": "CONFIG", "id": "ebea3c0847f84417b1fa672f4d391316" }],
   "queues": {
     "producers": [
       { "binding": "ANALYSIS_QUEUE", "queue": "faaas-review-staging-analysis" },
