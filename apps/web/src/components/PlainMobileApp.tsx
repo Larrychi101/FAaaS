@@ -6,17 +6,19 @@ import cassavaUrl from '../assets/plain-mobile/20b692958453b37d-image_880419ddd1
 
 const API = (import.meta.env.PUBLIC_API_URL || import.meta.env.VITE_API_BASE_URL || '').replace(/\/+$/, '');
 const faqs = [
+  ['What does agent do?', 'Your agent knows your name, walks your farm with you, helps you follow good planting steps, takes photo proof of visits, and stays with you from planting to sale.'],
+  ['Why small BLE device?', 'A small BLE device is planned to support field visit proof and may be issued where available. Your agent still knows you and walks your farm.'],
+  ['Does device replace agent?', 'No. The device may help support field visit records. Your local agent still knows your name and walks your farm with you.'],
   ['Is joining free?', 'Yes. Joining is free. We will stay with you from planting to sale. When your crop sells, you keep 95%. FAaaS keeps 5%. If no sale, no fee.'],
-  ['Where is the first program?', 'FAaaS is starting in Ikwuano, Abia State, with rice and cassava. Other places can join the waitlist for now.'],
-  ['Do I need a phone or app?', 'No app is needed. Your local agent can help you through the process and keep in touch.'],
-  ['What is the small BLE device?', 'A small BLE device is planned for field visit support and may be issued where available. It does not replace your local agent.'],
-  ['How do farm visits work?', 'Your local agent walks your farm with you, records each visit, and sends evidence for Main Office review.'],
-  ['What if I am outside Ikwuano?', 'The active pilot is in Ikwuano for now. Join the waitlist for your LGA and FAaaS can contact you when the program reaches your area.'],
+  ['What if farmer has no agent?', 'Join anyway. Main Office will find an agent near your community and tell you the agent name.'],
+  ['What if farmer is outside Ikwuano?', 'This program is in Ikwuano only for now. Join the waitlist for your LGA and we will tell you when FAaaS reaches your place.'],
+  ['How does farmer get paid?', 'When the buyer pays for your harvest batch, you keep 95% and FAaaS keeps 5%. Main Office records the sale and payment status. Your agent can explain the recorded status to you.'],
+  ['Does farm picture check decide land ownership?', 'No. Farm picture check can point to possible crop area. The agent confirms on the farm. Main Office decides with proof. It does not decide land ownership, legal farm edge, farmer record, or exact harvest amount.'],
 ];
 
 const pilotSteps = [
   ['First', '20 hectares in Ikwuano', 'Across Oboro, Ibere, Ariam/Usaka, and Oloko. Rice and cassava are the first pilot crops.'],
-  ['Next', 'All Abia — 17 LGAs', 'After Ikwuano works well, FAaaS plans to grow to every LGA in Abia State.'],
+  ['Next', 'All Abia — 17 LGAs', 'After Ikwuano works well, FAaaS grows to every LGA in Abia State.'],
   ['Long term', '20 hectares per LGA, Nigeria 774 LGAs', 'Grow LGA by LGA, with local agents who know farmers by name.'],
 ];
 
