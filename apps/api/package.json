@@ -1,0 +1,8 @@
+{
+  "name": "faaas-api",
+  "private": true,
+  "type": "module",
+  "scripts": { "build": "tsc --noEmit", "typecheck": "tsc --noEmit", "lint": "eslint src/phase0-entry.ts src/foundation.ts src/phase0.test.ts src/index.ts src/greenscape-review.ts src/greenscape-review.test.ts src/greenscape-access.test.ts", "test": "npm run test:unit", "test:unit": "node --experimental-strip-types --test src/phase0.test.ts src/greenscape-review.test.ts src/greenscape-access.test.ts", "test:sr9": "node scripts/sr9-local.mjs", "dev:phase0": "wrangler dev --config wrangler.dev.jsonc --local", "deploy": "wrangler deploy" },
+  "dependencies": { "@faaas/shared": "0.1.0", "hono": "^4.6.12" },
+  "devDependencies": { "@cloudflare/workers-types": "^4.20241205.0", "typescript": "^5.7.2", "wrangler": "^4.176.1" }
+}

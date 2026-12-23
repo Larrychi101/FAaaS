@@ -1,0 +1,139 @@
+{
+  "model_name": "convnext_small_fpn",
+  "architecture_variant": "group32_gelu_topdown",
+  "checkpoint": "weights/best.pt",
+  "checkpoint_epoch": 6,
+  "parameters": 50968295,
+  "classes": [
+    "other",
+    "tall_vegetation",
+    "grassland",
+    "cropland",
+    "built_up",
+    "bare_ground",
+    "water"
+  ],
+  "input_tile_px": 512,
+  "default_stride_px": 384,
+  "default_gsd_m": 0.2,
+  "normalization_mean": [
+    0.485,
+    0.456,
+    0.406
+  ],
+  "normalization_std": [
+    0.229,
+    0.224,
+    0.225
+  ],
+  "polygon_min_area_m2": 10.0,
+  "polygon_simplify_m": 0.4,
+  "full_validation_flair_miou_excl_other": 0.7162,
+  "inference_ms_per_tile_batch8": 18.4,
+  "default_tta": true,
+  "default_tta_flips": [
+    "identity",
+    "horizontal",
+    "vertical",
+    "horizontal_vertical"
+  ],
+  "default_logit_bias": {
+    "other": -0.3,
+    "tall_vegetation": 0.0,
+    "grassland": -0.1,
+    "cropland": -0.3,
+    "built_up": -0.1,
+    "bare_ground": 0.3,
+    "water": 0.0
+  },
+  "tta_bias_ms_per_tile_batch8": 73.63,
+  "tta_bias_benchmark_device": "cuda",
+  "tta_bias_remaining_validation": {
+    "tiles": 4350,
+    "pooled_miou_excl_other": 0.7177,
+    "region_mean_miou": 0.6488,
+    "tall_vegetation": 0.7997,
+    "grassland": 0.5014,
+    "cropland": 0.6856,
+    "identity_pooled_miou_excl_other": 0.7155,
+    "identity_region_mean_miou": 0.6464
+  },
+  "polygon_sweep_tta_bias": {
+    "protocol": {
+      "tiles": 200,
+      "regions": {
+        "D004-2021": 100,
+        "D037-2021": 100
+      },
+      "predictions": "cached TTA log-probabilities + constrained logit bias",
+      "selected": {
+        "min_area_m2": 10.0,
+        "simplify_m": 0.4
+      },
+      "previous": {
+        "min_area_m2": 5.0,
+        "simplify_m": 0.6
+      }
+    },
+    "metrics": {
+      "previous_5_0_6": {
+        "pooled_miou": 0.726,
+        "region_mean_miou": 0.6565,
+        "tall_vegetation": 0.7532,
+        "grassland": 0.4674,
+        "cropland": 0.7538,
+        "polygons_per_tile": 12.75,
+        "vertices_per_ha": 244.1645
+      },
+      "selected_10_0_4": {
+        "pooled_miou": 0.7267,
+        "region_mean_miou": 0.6571,
+        "tall_vegetation": 0.7539,
+        "grassland": 0.468,
+        "cropland": 0.754,
+        "polygons_per_tile": 10.84,
+        "vertices_per_ha": 302.043
+      },
+      "cleaner_20_0_4": {
+        "pooled_miou": 0.7263,
+        "region_mean_miou": 0.6567,
+        "tall_vegetation": 0.753,
+        "grassland": 0.4676,
+        "cropland": 0.754,
+        "polygons_per_tile": 8.69,
+        "vertices_per_ha": 285.3537
+      },
+      "finer_10_0_2": {
+        "pooled_miou": 0.7272,
+        "region_mean_miou": 0.6576,
+        "tall_vegetation": 0.7545,
+        "grassland": 0.4685,
+        "cropland": 0.7541,
+        "polygons_per_tile": 10.84,
+        "vertices_per_ha": 557.7135
+      }
+    },
+    "decision": "Adopt 10.0 m2 / 0.4 m. Reject 20.0 m2 for small-patch deletion risk and lower IoU than selected. Reject 0.2 m simplify for excessive vertices per hectare."
+  },
+  "single_pass_inference_ms_per_tile_batch8": 18.4,
+  "default_inference_ms_per_tile_batch8": 73.63,
+  "polygon_min_area_mode": "class_specific",
+  "polygon_class_min_area_m2": {
+    "tall_vegetation": 10.0,
+    "grassland": 30.0,
+    "cropland": 30.0,
+    "default": 10.0
+  },
+  "fair_polygon_holdout": {
+    "tiles": 400,
+    "protocol": "GT connected components >=10 m2, greedy IoU>=0.5, tall/grass/crop",
+    "vegetation_precision": 0.4846,
+    "vegetation_recall": 0.3684,
+    "vegetation_f1": 0.4186,
+    "macro_f1": 0.4573,
+    "tall_vegetation_f1": 0.4591,
+    "grassland_f1": 0.3121,
+    "cropland_f1": 0.6008,
+    "vertices_per_hectare": 308.7
+  }
+}

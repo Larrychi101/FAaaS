@@ -1,0 +1,27 @@
+{
+  "name": "faaas-production-foundations",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "apps/api",
+    "apps/web",
+    "packages/shared"
+  ],
+  "scripts": {
+    "build": "npm run build --workspace @faaas/shared && npm run build --workspace faaas-api && npm run build --workspace faaas-web && npm run build:phase0 --workspace faaas-web",
+    "typecheck": "npm run typecheck --workspace @faaas/shared && npm run typecheck --workspace faaas-api && npm run typecheck --workspace faaas-web",
+    "lint": "npm run lint --workspace @faaas/shared && npm run lint --workspace faaas-api && npm run lint --workspace faaas-web",
+    "test": "npm run test:unit",
+    "test:unit": "npm test --workspace @faaas/shared && npm run test:unit --workspace faaas-api",
+    "test:sr9": "npm run test:sr9 --workspace faaas-api",
+    "dev": "node scripts/dev.mjs",
+    "dev:api": "npm run dev:phase0 --workspace faaas-api",
+    "dev:web": "npm run dev --workspace faaas-web"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "eslint": "^10.17.0",
+    "typescript": "^5.7.2",
+    "typescript-eslint": "^8.77.0"
+  }
+}

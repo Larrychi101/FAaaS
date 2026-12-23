@@ -1,0 +1,12 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "faaas-api-staging",
+  "main": "src/phase0-entry.ts",
+  "compatibility_date": "2026-12-22",
+  "workers_dev": true,
+  "preview_urls": false,
+  "vars": { "ENVIRONMENT": "staging", "ACCESS_TOKEN_TTL_SECONDS": "900", "REFRESH_TOKEN_TTL_SECONDS": "2592000", "PILOT_SCOPE_LOCK": "true" },
+  "d1_databases": [{ "binding": "DB", "database_name": "faaas-staging", "database_id": "e6c71eaa-f101-4d7c-a5ff-12482c7af341", "migrations_dir": "migrations/phase0" }],
+  "r2_buckets": [{ "binding": "ASSETS", "bucket_name": "faaas-assets-staging" }],
+  "queues": { "producers": [{ "binding": "INTEGRATION_QUEUE", "queue": "faaas-staging-integration" }, { "binding": "ANALYSIS_QUEUE", "queue": "faaas-staging-analysis" }, { "binding": "INTEGRATION_DLQ", "queue": "faaas-staging-integration-dlq" }, { "binding": "ANALYSIS_DLQ", "queue": "faaas-staging-analysis-dlq" }] }
+}

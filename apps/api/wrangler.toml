@@ -1,0 +1,57 @@
+name = "faaas-api"
+main = "src/index.ts"
+compatibility_date = "2026-12-21"
+
+[vars]
+MODEL_VERSION = "greenscape-champion-epoch6-tta-bias-v1"
+GREENSCAPE_API_URL = "https://larrychi101--greenscape-inference-fastapi-app.us-east.modal.run"
+WHATSAPP_API_VERSION = "v27.0"
+ZOHO_ACCOUNTS_URL = "https://accounts.zoho.com"
+ZOHO_API_DOMAIN = "https://www.zohoapis.com"
+ZOHO_BIGIN_MODULE = "Contacts"
+ZOHO_FIELD_MAP_JSON = "{}"
+R2_BUCKET = "faaas-assets-prod"
+R2_ENDPOINT_URL = "https://cb4b122bccb123443f742b8795c87f0e.r2.cloudflarestorage.com"
+WHATSAPP_TEMPLATE_NAME = "plot_analysis_complete"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "faaas-prod"
+database_id = "faec5187-0700-4408-b710-1cc1148342a8"
+migrations_dir = "migrations"
+
+[[r2_buckets]]
+binding = "ASSETS"
+bucket_name = "faaas-assets-prod"
+
+[[kv_namespaces]]
+binding = "CONFIG"
+id = "de6ad557f9354c8e96433a5c5c1dc2ed"
+
+[[queues.producers]]
+binding = "ANALYSIS_QUEUE"
+queue = "greenscape-analysis"
+
+[[queues.producers]]
+binding = "WHATSAPP_QUEUE"
+queue = "faaas-whatsapp-outbound"
+
+[[queues.producers]]
+binding = "ZOHO_QUEUE"
+queue = "faaas-zoho-sync"
+
+[[queues.consumers]]
+queue = "greenscape-analysis"
+max_batch_size = 1
+max_retries = 3
+dead_letter_queue = "greenscape-analysis-dlq"
+
+[[queues.consumers]]
+queue = "faaas-whatsapp-outbound"
+max_batch_size = 10
+max_retries = 3
+
+[[queues.consumers]]
+queue = "faaas-zoho-sync"
+max_batch_size = 10
+max_retries = 3

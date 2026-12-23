@@ -1,0 +1,42 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "faaas-review-staging",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-23",
+  "workers_dev": true,
+  "preview_urls": false,
+  "vars": {
+    "ENVIRONMENT": "staging",
+    "MODEL_VERSION": "greenscape-champion-epoch6-tta-bias-v1",
+    "GREENSCAPE_CHECKPOINT_SHA256": "0d6c2c150179289cc8fe545ea51a21c7f2901d8d76afeda61ddb4da60d438413",
+    "GREENSCAPE_PREPROCESSING_VERSION": "greenscape-rgb-clip-v1",
+    "GREENSCAPE_API_URL": "REQUIRES_STAGING_MODAL_ENDPOINT",
+    "R2_BUCKET": "faaas-review-staging",
+    "WHATSAPP_API_VERSION": "v27.0",
+    "ZOHO_ACCOUNTS_URL": "https://accounts.zoho.com",
+    "ZOHO_API_DOMAIN": "https://www.zohoapis.com",
+    "ZOHO_BIGIN_MODULE": "Contacts",
+    "ZOHO_FIELD_MAP_JSON": "{}",
+    "WHATSAPP_TEMPLATE_NAME": "plot_analysis_complete"
+  },
+  "d1_databases": [{
+    "binding": "DB",
+    "database_name": "faaas-review-staging",
+    "database_id": "REQUIRES_NEW_EMPTY_STAGING_DATABASE_ID",
+    "migrations_dir": "migrations"
+  }],
+  "r2_buckets": [{ "binding": "ASSETS", "bucket_name": "faaas-review-staging" }],
+  "kv_namespaces": [{ "binding": "CONFIG", "id": "REQUIRES_STAGING_KV_NAMESPACE_ID" }],
+  "queues": {
+    "producers": [
+      { "binding": "ANALYSIS_QUEUE", "queue": "faaas-review-staging-analysis" },
+      { "binding": "WHATSAPP_QUEUE", "queue": "faaas-review-staging-whatsapp" },
+      { "binding": "ZOHO_QUEUE", "queue": "faaas-review-staging-zoho" }
+    ],
+    "consumers": [
+      { "queue": "faaas-review-staging-analysis", "max_batch_size": 1, "max_retries": 3, "dead_letter_queue": "faaas-review-staging-analysis-dlq" },
+      { "queue": "faaas-review-staging-whatsapp", "max_batch_size": 10, "max_retries": 3 },
+      { "queue": "faaas-review-staging-zoho", "max_batch_size": 10, "max_retries": 3 }
+    ]
+  }
+}

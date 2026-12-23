@@ -1,0 +1,12 @@
+node_modules/
+.wrangler/
+dist/
+dist-phase0/
+**/dist-phase0/
+.astro/
+__pycache__/
+*.py[cod]
+.env
+.env.*.local
+.dev.vars
+**/.cache/
