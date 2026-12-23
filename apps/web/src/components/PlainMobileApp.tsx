@@ -308,7 +308,7 @@ function Landing({ ctx }: any) {
     {/* HERO */}
     <section className="max-w-6xl mx-auto px-4 pt-4 sm:pt-8">
       <div className="relative rounded-[2rem] overflow-hidden min-h-[560px] sm:min-h-[600px] flex items-end">
-        <img src={heroUrl} alt="Farmer and agent walking together in a rice and cassava farm" className="absolute inset-0 w-full h-full object-cover" />
+        <img src={heroUrl.src} alt="Farmer and agent walking together in a rice and cassava farm" className="absolute inset-0 w-full h-full object-cover" />
         <div className="absolute inset-0 bg-gradient-to-t from-[#07240f]/95 via-[#07240f]/55 to-transparent" />
         <div className="relative p-5 sm:p-10 max-w-2xl text-white rise">
           <Tag tone="gold"><MapPin size={13} /> Starting in Ikwuano, Abia State · Demo</Tag>
@@ -401,8 +401,8 @@ function Landing({ ctx }: any) {
       <SectionTitle sub="Two first pilot crops. Joining is free for both.">Programs</SectionTitle>
       <div className="grid md:grid-cols-2 gap-5">
         {[
-          { img: riceUrl, alt: "Rice farm in Ikwuano", name: "Ikwuano Rice", who: "Rice farmers in Oboro, Ibere, Ariam/Usaka, and Oloko with farm land ready this season.", agent: "Walks your rice farm every week, checks water level in crop, sends photo proof to main office.", get: "Help from planting to sale, Farm Record Card, and buyer who buys in bulk when harvest is ready. You keep 95%." },
-          { img: cassavaUrl, alt: "Cassava farm in Ikwuano", name: "Ikwuano Roots — Cassava", who: "Cassava farmers in the four clans who want steady help and a ready buyer at harvest.", agent: "Checks your cassava growth, helps with weeding time, and records every visit with photo proof.", get: "Help from planting to sale, Farm Record Card, and harvest batch booking. You keep 95% when crop sells." },
+          { img: riceUrl.src, alt: "Rice farm in Ikwuano", name: "Ikwuano Rice", who: "Rice farmers in Oboro, Ibere, Ariam/Usaka, and Oloko with farm land ready this season.", agent: "Walks your rice farm every week, checks water level in crop, sends photo proof to main office.", get: "Help from planting to sale, Farm Record Card, and buyer who buys in bulk when harvest is ready. You keep 95%." },
+          { img: cassavaUrl.src, alt: "Cassava farm in Ikwuano", name: "Ikwuano Roots — Cassava", who: "Cassava farmers in the four clans who want steady help and a ready buyer at harvest.", agent: "Checks your cassava growth, helps with weeding time, and records every visit with photo proof.", get: "Help from planting to sale, Farm Record Card, and harvest batch booking. You keep 95% when crop sells." },
         ].map(p => <article key={p.name} className="bg-[var(--paper)] border border-[var(--line)] rounded-[2rem] overflow-hidden shadow-sm flex flex-col">
           <div className="aspect-[4/3] overflow-hidden"><img src={p.img} alt={p.alt} className="w-full h-full object-cover hover:scale-105 transition duration-500" /></div>
           <div className="p-6 flex flex-col grow">
