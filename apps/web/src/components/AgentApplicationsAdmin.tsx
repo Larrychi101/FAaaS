@@ -1,7 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { Check, ChevronLeft, Clock3, LogOut, MapPin, Phone, ShieldAlert, X } from 'lucide-react';
 
-const API = ((import.meta.env.PUBLIC_API_URL || import.meta.env.VITE_API_BASE_URL || '')).replace(/\/+$/, '');
+const API = ((import.meta.env.DEV ? 'http://127.0.0.1:8793' : (import.meta.env.PUBLIC_API_URL || import.meta.env.VITE_API_BASE_URL || ''))).replace(/\/+$/, '');
+const COOKIE_SESSION = '__cookie__';
+function apiFetch(input: RequestInfo | URL, init: RequestInit = {}) { const headers = new Headers(init.headers); if (['POST','PUT','PATCH','DELETE'].includes((init.method || 'GET').toUpperCase())) headers.set('X-FAaaS-CSRF','1'); return fetch(input, { ...init, headers, credentials: 'include' }); }
 type Application = { id: string; status: string; created_at: string; profile: Record<string, any> };
 
 export default function AgentApplicationsAdmin() {
@@ -13,19 +15,17 @@ export default function AgentApplicationsAdmin() {
   const [notice, setNotice] = useState('');
 
   async function load(activeToken: string) {
-    const response = await fetch(`${API}/v1/agent-applications?status=pending`, { headers: { authorization: `Bearer ${activeToken}` } });
+    const response = await apiFetch(`${API}/v1/agent-applications?status=pending`, { headers: activeToken === COOKIE_SESSION ? {} : { authorization: `Bearer ${activeToken}` } });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
     setRows(data.applications ?? []);
   }
 
   useEffect(() => {
-    const current = sessionStorage.getItem('faaas_session') ?? '';
-    if (!current) { setError('Sign in to HQ before reviewing agent applications.'); setReady(true); return; }
-    fetch(`${API}/auth/me`, { headers: { authorization: `Bearer ${current}` } }).then(async response => {
+    apiFetch(`${API}/auth/me`).then(async response => {
       const result = await response.json().catch(() => ({}));
-      if (!response.ok || result.user?.role !== 'hq') throw new Error('This page requires an HQ account.');
-      setToken(current); await load(current);
+      if (response.ok && result.user?.role === 'hq') { setToken(COOKIE_SESSION); await load(COOKIE_SESSION); }
+      else if (response.status !== 401) setError('This page requires an HQ account.');
     }).catch(reason => setError(reason instanceof Error ? reason.message : 'Unable to load applications.')).finally(() => setReady(true));
   }, []);
 
@@ -33,7 +33,7 @@ export default function AgentApplicationsAdmin() {
     if (!token) { setError('Sign in to HQ before reviewing applications.'); return; }
     setBusyId(application.id); setError(''); setNotice('');
     try {
-      const response = await fetch(`${API}/v1/agent-applications/${encodeURIComponent(application.id)}/review`, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ decision }) });
+      const response = await apiFetch(`${API}/v1/agent-applications/${encodeURIComponent(application.id)}/review`, { method: 'POST', headers: { ...(token === COOKIE_SESSION ? {} : { authorization: `Bearer ${token}` }), 'content-type': 'application/json' }, body: JSON.stringify({ decision }) });
       const result = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(result.error || `Request failed (${response.status})`);
       setRows(current => current.filter(row => row.id !== application.id));
@@ -42,7 +42,7 @@ export default function AgentApplicationsAdmin() {
     finally { setBusyId(''); }
   }
 
-  function signOut() { sessionStorage.removeItem('faaas_session'); window.location.href = '/hq/'; }
+  async function signOut() { await apiFetch(`${API}/auth/logout`, { method: 'POST' }).catch(() => {}); window.location.href = '/hq/'; }
   if (!ready) return <main className="grid min-h-screen place-items-center bg-[#F7F8F5] font-semibold">Loading applications…</main>;
   return <main className="min-h-screen bg-[#F7F8F5] text-[#10251B]"><header className="border-b border-[#0E2E1F]/10 bg-white"><div className="mx-auto flex max-w-5xl items-center justify-between px-4 py-4 sm:px-6"><div><a href="/" className="font-display text-xl font-extrabold">FAaaS<span className="text-[#1A7A4A]">.</span></a><p className="mt-1 text-xs font-bold text-[#708075]">HQ · Agent applications</p></div><div className="flex gap-2"><a href="/hq/" className="inline-flex items-center gap-1 rounded-full border border-[#DCE9DF] px-3 py-2 text-xs font-extrabold"><ChevronLeft size={14} />HQ dashboard</a><button onClick={signOut} className="inline-flex items-center gap-1 rounded-full bg-[#0E2E1F] px-3 py-2 text-xs font-extrabold text-white"><LogOut size={14} />Sign out</button></div></div></header>
     <div className="mx-auto max-w-5xl px-4 py-7 sm:px-6 sm:py-10"><p className="text-xs font-extrabold tracking-[.18em] text-[#1A7A4A]">REVIEW QUEUE</p><h1 className="font-display mt-2 text-3xl font-semibold">Agent applications</h1><p className="mt-2 max-w-2xl text-sm leading-relaxed text-[#5A6E63]">Review the applicant’s location, role fit, ID details, guarantor and agreement choice. Approval creates their agent record and the four starter tasks. Portal credentials are provisioned separately by HQ.</p>

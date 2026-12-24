@@ -4,17 +4,20 @@ type Row<T> = { id: string; value: T };
 type Farmer = { name: string; crop?: string; agentId?: string; agentName?: string; assignedAgent?: string };
 type Plot = { farmer: string; farmerId?: string; crop?: string; areaHa?: number; claimedHa?: number };
 type Agent = { name: string; agentId?: string };
-const API = ((import.meta.env.PUBLIC_API_URL || import.meta.env.VITE_API_BASE_URL || '')).replace(/\/+$/, '');
+const API = ((import.meta.env.DEV ? 'http://127.0.0.1:8793' : (import.meta.env.PUBLIC_API_URL || import.meta.env.VITE_API_BASE_URL || ''))).replace(/\/+$/, '');
 
-async function request(path: string, init: RequestInit = {}) {
-  const token = sessionStorage.getItem('faaas_session') ?? '';
-  const response = await fetch(`${API}${path}`, { ...init, headers: { authorization: `Bearer ${token}`, ...(init.body ? { 'content-type': 'application/json' } : {}), ...init.headers } });
+async function request(path: string, init: RequestInit = {}, cookieAuth = false) {
+  const token = cookieAuth ? '' : (sessionStorage.getItem('faaas_session') ?? '');
+  const headers = new Headers({ ...(token ? { authorization: `Bearer ${token}` } : {}), ...(init.body ? { 'content-type': 'application/json' } : {}), ...init.headers });
+  if (cookieAuth && ['POST','PUT','PATCH','DELETE'].includes((init.method || 'GET').toUpperCase())) headers.set('X-FAaaS-CSRF','1');
+  const response = await fetch(`${API}${path}`, { ...init, ...(cookieAuth ? { credentials: 'include' as const } : {}), headers });
   const body = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(body.message || body.error || `Request failed (${response.status})`);
   return body;
 }
 
-export default function PlotAnalysisPanel({ onClose, agentMode = false }: { onClose: () => void; agentMode?: boolean }) {
+export default function PlotAnalysisPanel({ onClose, agentMode = false, cookieAuth = false }: { onClose: () => void; agentMode?: boolean; cookieAuth?: boolean }) {
+  const useCookieAuth = agentMode || cookieAuth;
   const [farmers, setFarmers] = useState<Row<Farmer>[]>([]);
   const [plots, setPlots] = useState<Row<Plot>[]>([]);
   const [agents, setAgents] = useState<Row<Agent>[]>([]);
@@ -34,7 +37,7 @@ export default function PlotAnalysisPanel({ onClose, agentMode = false }: { onCl
 
   useEffect(() => {
     if (agentMode) {
-      request('/agent/dashboard').then((dashboard:any)=>{
+      request('/agent/dashboard', {}, true).then((dashboard:any)=>{
         setFarmers((dashboard.farmers||[]).map((farmer:any)=>({id:farmer.id,value:{name:farmer.name,agentId:dashboard.agent.unique_agent_id,agentName:dashboard.agent.name,...farmer}})));
         setPlots((dashboard.plots||[]).map((plot:any)=>({id:plot.id,value:{farmer:plot.farmer_name,crop:plot.crop,claimedHa:plot.claimed_area_ha,areaHa:plot.claimed_area_ha,points:plot.profile?.points||[]}})));
         setAgents([{id:dashboard.agent.id,value:{name:dashboard.agent.name,agentId:dashboard.agent.unique_agent_id}}]);
@@ -50,7 +53,7 @@ export default function PlotAnalysisPanel({ onClose, agentMode = false }: { onCl
     let alive = true;
     const poll = async () => {
       try {
-        const current = await request(`/v1/plot-analyses/${encodeURIComponent(jobId)}`);
+        const current = await request(`/v1/plot-analyses/${encodeURIComponent(jobId)}`, {}, useCookieAuth);
         if (!alive) return;
         setJob(current);
         setStatus(current.status === 'running' ? 'checking' : current.status);
@@ -60,7 +63,7 @@ export default function PlotAnalysisPanel({ onClose, agentMode = false }: { onCl
     void poll();
     const timer = window.setInterval(() => { if (job?.status !== 'completed' && job?.status !== 'failed') void poll(); }, 4000);
     return () => { alive = false; window.clearInterval(timer); };
-  }, [jobId, job?.status]);
+  }, [jobId, job?.status, useCookieAuth]);
 
   const selectedPlot = plots.find(plot => plot.id === plotId);
   const selectedFarmer = useMemo(() => selectedPlot ? farmers.find(f => f.id === selectedPlot.value.farmerId) ?? farmers.find(f => f.value.name === selectedPlot.value.farmer) : undefined, [farmers, selectedPlot]);
@@ -71,7 +74,7 @@ export default function PlotAnalysisPanel({ onClose, agentMode = false }: { onCl
     try {
       if (!selectedPlot || !selectedFarmer || !selectedAgent) throw new Error('This plot needs a saved farmer and assigned agent before analysis.');
       if (!file || !/\.tiff?$/i.test(file.name)) throw new Error('Choose an RGB GeoTIFF (.tif or .tiff).');
-      const upload = await request('/v1/uploads/presign', { method: 'POST', body: JSON.stringify({ farmer_id: selectedFarmer.id, filename: file.name, size_bytes: file.size }) });
+      const upload = await request('/v1/uploads/presign', { method: 'POST', body: JSON.stringify({ farmer_id: selectedFarmer.id, filename: file.name, size_bytes: file.size }) }, useCookieAuth);
       const put = await fetch(upload.upload_url, { method: 'PUT', body: file, headers: { 'content-type': 'application/octet-stream' } });
       if (!put.ok) throw new Error(`R2 upload failed (HTTP ${put.status}). Check the bucket CORS setup and try again.`);
       setStatus('Queueing GreenScape analysis…');
@@ -86,7 +89,7 @@ export default function PlotAnalysisPanel({ onClose, agentMode = false }: { onCl
         imagery: { tile_id: tileId.trim(), r2_key: upload.key, source: sourceType, source_type: sourceType, capture_date: captureDate, crs: crs.trim(), gsd_m: Number(gsd), band_order: [1, 2, 3], nodata: nodata === '' ? null : Number(nodata) },
         plot_geometry: { type: 'Polygon', coordinates: [coords] }, plot_geometry_crs: 'EPSG:4326'
       };
-      const result = await request('/v1/plot-analyses', { method: 'POST', headers: { 'Idempotency-Key': `web-${crypto.randomUUID()}` }, body: JSON.stringify(body) });
+      const result = await request('/v1/plot-analyses', { method: 'POST', headers: { 'Idempotency-Key': `web-${crypto.randomUUID()}` }, body: JSON.stringify(body) }, useCookieAuth);
       setJobId(result.job_id); setJob(result); setStatus(result.status);
     } catch (reason) { setError(reason instanceof Error ? reason.message : 'Unable to submit plot analysis.'); setStatus(''); }
     finally { setBusy(false); }
