@@ -1,21 +1,43 @@
-import { Hono } from 'hono';
+﻿import { Hono } from 'hono';
 import { cors } from 'hono/cors';
 import type { Queue, D1Database, R2Bucket } from '@cloudflare/workers-types';
 import { GREENSCAPE } from '@faaas/shared';
 import { plotBounds, validateInferenceEvidence, validatePolygonCollection } from './greenscape-review.ts';
+import { defaultLocationLabel, polygonAgreementMetricsM2, polygonSource, walkedPolygon } from './field-workflow.ts';
 
-type Env = { Bindings: { DB: D1Database; ASSETS: R2Bucket; ANALYSIS_QUEUE: Queue; WHATSAPP_QUEUE: Queue; ZOHO_QUEUE: Queue; CONFIG: KVNamespace; MODEL_VERSION: string; GREENSCAPE_CHECKPOINT_SHA256: string; GREENSCAPE_PREPROCESSING_VERSION: string; GREENSCAPE_API_URL: string; ENVIRONMENT?: string; NIPOST_POSTCODE_LOOKUP_URL?: string; NIPOST_API_KEY?: string; WHATSAPP_API_VERSION: string; ZOHO_ACCOUNTS_URL: string; ZOHO_API_DOMAIN: string; ZOHO_BIGIN_MODULE: string; ZOHO_FIELD_MAP_JSON: string; WHATSAPP_TEMPLATE_NAME: string; R2_BUCKET: string; R2_ENDPOINT_URL?: string; R2_ACCESS_KEY_ID?: string; R2_SECRET_ACCESS_KEY?: string; GREENSCAPE_API_KEY?: string; HF_SPACE_TOKEN?: string; API_SERVICE_TOKEN?: string; WHATSAPP_VERIFY_TOKEN?: string; WHATSAPP_APP_SECRET?: string; WHATSAPP_TOKEN?: string; WHATSAPP_PHONE_NUMBER_ID?: string; ZOHO_CLIENT_ID?: string; ZOHO_CLIENT_SECRET?: string; ZOHO_REFRESH_TOKEN?: string } };
+type Env = { Bindings: { DB: D1Database; ASSETS: R2Bucket; ANALYSIS_QUEUE: Queue; WHATSAPP_QUEUE: Queue; ZOHO_QUEUE: Queue; CONFIG: KVNamespace; MODEL_VERSION: string; GREENSCAPE_CHECKPOINT_SHA256: string; GREENSCAPE_PREPROCESSING_VERSION: string; GREENSCAPE_API_URL: string; ENVIRONMENT?: string; WEB_ORIGIN?: string; PUBLIC_WEB_URL?: string; RESEND_API_KEY?: string; RESET_EMAIL_FROM?: string; NIPOST_POSTCODE_LOOKUP_URL?: string; NIPOST_API_KEY?: string; WHATSAPP_API_VERSION: string; ZOHO_ACCOUNTS_URL: string; ZOHO_API_DOMAIN: string; ZOHO_BIGIN_MODULE: string; ZOHO_FIELD_MAP_JSON: string; WHATSAPP_TEMPLATE_NAME: string; R2_BUCKET: string; R2_ENDPOINT_URL?: string; R2_ACCESS_KEY_ID?: string; R2_SECRET_ACCESS_KEY?: string; GREENSCAPE_API_KEY?: string; HF_SPACE_TOKEN?: string; API_SERVICE_TOKEN?: string; WHATSAPP_VERIFY_TOKEN?: string; WHATSAPP_APP_SECRET?: string; WHATSAPP_TOKEN?: string; WHATSAPP_ACCESS_TOKEN?: string; WHATSAPP_PHONE_NUMBER_ID?: string; WHATSAPP_PUBLIC_NUMBER?: string; PUBLIC_FARMER_APPLICATIONS_ENABLED?: string; PUBLIC_AGENT_APPLICATIONS_ENABLED?: string; WAITLIST_ENABLED?: string; AGENT_WHATSAPP_INTAKE_ENABLED?: string; EVIDENCE_SUBMISSION_ENABLED?: string; GREENSCAPE_JOBS_ENABLED?: string; BUYER_BATCH_RELEASE_ENABLED?: string; ZOHO_SYNC_ENABLED?: string; NOTIFICATIONS_ENABLED?: string; ZOHO_CLIENT_ID?: string; ZOHO_CLIENT_SECRET?: string; ZOHO_REFRESH_TOKEN?: string } };
 const app = new Hono<Env>();
-app.use('*', cors({ origin: '*', allowHeaders: ['Authorization', 'Content-Type', 'Idempotency-Key', 'X-Hub-Signature-256'], allowMethods: ['GET', 'POST', 'PATCH', 'OPTIONS'] }));
+const allowedWebOrigins = new Set(['https://faaas-web.pages.dev', 'https://faaas-web-staging.pages.dev', 'http://localhost:4321', 'http://127.0.0.1:4321']);
+app.use('*', cors({ origin: origin => allowedWebOrigins.has(origin) ? origin : '', credentials: true, allowHeaders: ['Authorization', 'Content-Type', 'Idempotency-Key', 'X-Hub-Signature-256', 'X-FAaaS-CSRF'], allowMethods: ['GET', 'POST', 'PATCH', 'OPTIONS'] }));
+app.use('*', async (c, next) => {
+  if (c.req.method === 'GET' || c.req.method === 'HEAD' || c.req.method === 'OPTIONS') return next();
+  if ((c.req.header('authorization') ?? '').startsWith('Bearer ')) return next();
+  const cookieHeader = c.req.header('cookie') ?? '';
+  if (!cookieHeader.split(';').some(part => part.trim().startsWith('__Host-faaas_session='))) return next();
+  const origin = c.req.header('origin') ?? '';
+  if (!allowedWebOrigins.has(origin) || c.req.header('x-faaas-csrf') !== '1') return c.json({ error: 'csrf_validation_failed' }, 403);
+  return next();
+});
 const id = () => crypto.randomUUID();
 const json = (v: unknown, status = 200) => Response.json(v, { status });
+function toWhatsAppNumber(phone: string) {
+  const digits = phone.replace(/\D/g, '');
+  if (phone.trim().startsWith('+') && digits.length >= 8 && digits.length <= 15) return digits;
+  if (digits.startsWith('234') && digits.length === 13) return digits;
+  if (digits.startsWith('0') && digits.length === 11) return `234${digits.slice(1)}`;
+  return '';
+}
+function canonicalPhone(phone: string) { const number = toWhatsAppNumber(phone); return number ? `+${number}` : ''; }
 const MAX_ANALYSIS_IMAGE_BYTES = 64 * 1024 * 1024;
-const maskPhone = (value: unknown) => typeof value === 'string' && value.length > 5 ? `${value.slice(0,3)}••••${value.slice(-2)}` : null;
+const maskPhone = (value: unknown) => typeof value === 'string' && value.length > 5 ? `${value.slice(0,3)}\u2022\u2022\u2022\u2022${value.slice(-2)}` : null;
 function stripAggregatorPrivateFields(value: any): any {
   if (Array.isArray(value)) return value.map(stripAggregatorPrivateFields);
   if (!value || typeof value !== 'object') return value;
-  const blocked = new Set(['phone','farmerphone','farmersummary','internalnote','internalnotes','note','notes','evidence','rawevidence','artifacts','polygons','polygonartifact','classsummary','pins','confidence']);
-  return Object.fromEntries(Object.entries(value).filter(([key]) => !blocked.has(key.replace(/[_-]/g, '').toLowerCase())).map(([key, item]) => [key, stripAggregatorPrivateFields(item)]));
+  const blocked = new Set(['phone','farmer','farmername','farmerphone','farmersummary','internalnote','internalnotes','note','notes','summary','evidence','rawevidence','artifacts','polygons','polygonartifact','geometry','coordinates','latitude','longitude','classsummary','pins','confidence','r2key','storagekey','objectkey']);
+  return Object.fromEntries(Object.entries(value).filter(([key]) => {
+    const normalized = key.replace(/[_-]/g, '').toLowerCase();
+    return !blocked.has(normalized) && !normalized.includes('farmer') && !normalized.includes('phone') && !normalized.includes('mobile') && !normalized.includes('evidence') && !normalized.includes('artifact') && !normalized.includes('polygon') && !normalized.includes('boundary') && !normalized.includes('geometry') && !normalized.includes('coordinate') && !normalized.includes('correction') && !normalized.includes('latitude') && !normalized.includes('longitude') && normalized !== 'lat' && normalized !== 'lng' && !normalized.endsWith('name') && !normalized.endsWith('url') && !normalized.endsWith('key');
+  }).map(([key, item]) => [key, stripAggregatorPrivateFields(item)]));
 }
 const validImagerySources = new Set(['whatsapp_photo', 'drone_geotiff', 'satellite_tile', 'manual_upload']);
 const hex = (bytes: Uint8Array) => Array.from(bytes, value => value.toString(16).padStart(2, '0')).join('');
@@ -33,6 +55,75 @@ async function writeAudit(db: D1Database, user: any, action: string, entityType:
   await db.prepare('INSERT INTO audit_events(id,actor_id,actor_email,action,entity_type,entity_id,summary_json) VALUES(?,?,?,?,?,?,?)')
     .bind(id(), String(user?.id ?? 'unknown'), String(user?.email ?? 'unknown'), action, entityType, entityId, JSON.stringify(summary)).run();
 }
+const featureNames = ['PUBLIC_FARMER_APPLICATIONS_ENABLED','PUBLIC_AGENT_APPLICATIONS_ENABLED','WAITLIST_ENABLED','AGENT_WHATSAPP_INTAKE_ENABLED','EVIDENCE_SUBMISSION_ENABLED','GREENSCAPE_JOBS_ENABLED','BUYER_BATCH_RELEASE_ENABLED','ZOHO_SYNC_ENABLED','NOTIFICATIONS_ENABLED'] as const;
+type FeatureName = typeof featureNames[number];
+async function featureEnabled(env: Env['Bindings'], name: FeatureName): Promise<boolean> {
+  try {
+    const override = await env.CONFIG.get(`feature:${name}`);
+    if (override === 'enabled') return true;
+    if (override === 'disabled') return false;
+  } catch { return false; }
+  return (env as any)[name] === 'true';
+}
+async function featureStates(env: Env['Bindings']) {
+  return Object.fromEntries(await Promise.all(featureNames.map(async name => [name,await featureEnabled(env,name)])));
+}
+async function sendWhatsAppText(env: Env['Bindings'], phoneE164: string, text: string) {
+  const accessToken = env.WHATSAPP_ACCESS_TOKEN || env.WHATSAPP_TOKEN;
+  if (!accessToken || !env.WHATSAPP_PHONE_NUMBER_ID) throw new Error('whatsapp_outbound_unconfigured');
+  const response = await fetch(`https://graph.facebook.com/${env.WHATSAPP_API_VERSION}/${env.WHATSAPP_PHONE_NUMBER_ID}/messages`, {
+    method: 'POST', headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ messaging_product: 'whatsapp', recipient_type: 'individual', to: phoneE164.replace('+',''), type: 'text', text: { preview_url: false, body: text.slice(0, 4000) } })
+  });
+  if (!response.ok) throw new Error(`whatsapp_send_failed_${response.status}`);
+  const result: any = await response.json().catch(() => ({}));
+  const providerId = result?.messages?.[0]?.id ?? null;
+  const identity = await env.DB.prepare("SELECT agent_id FROM whatsapp_identities WHERE phone_e164=? AND status='linked'").bind(phoneE164).first<any>();
+  await env.DB.prepare("INSERT INTO whatsapp_outbound_messages(id,provider_message_id,agent_id,phone_e164,purpose,status) VALUES(?,?,?,?,?,'sent')").bind(id(),providerId,identity?.agent_id ?? null,phoneE164,'agent_conversation').run();
+  return providerId;
+}
+async function notifyAgentEvidenceDecision(env: Env['Bindings'], agentId: string, packageId: string, text: string) {
+  if (!(await featureEnabled(env,'NOTIFICATIONS_ENABLED'))) {
+    await writeSync(env,'whatsapp','evidence_package',packageId,'disabled','Notifications are paused by Main Office');
+    return 'disabled';
+  }
+  const identity = await env.DB.prepare("SELECT phone_e164 FROM whatsapp_identities WHERE agent_id=? AND status='linked'").bind(agentId).first<any>();
+  if (!identity) {
+    await writeSync(env,'whatsapp','evidence_package',packageId,'disabled','Agent WhatsApp is not linked');
+    return 'disabled';
+  }
+  const recent = await env.DB.prepare("SELECT received_at FROM whatsapp_messages WHERE agent_id=? AND status='processed' ORDER BY received_at DESC LIMIT 1").bind(agentId).first<any>();
+  if (!recent || Date.now() - Date.parse(recent.received_at) > 24 * 60 * 60 * 1000) {
+    await writeSync(env,'whatsapp','evidence_package',packageId,'pending','Approved outside-window review template is not configured');
+    return 'template_required';
+  }
+  try {
+    await sendWhatsAppText(env,identity.phone_e164,text);
+    await writeSync(env,'whatsapp','evidence_package',packageId,'completed',null);
+    return 'sent';
+  } catch {
+    await writeSync(env,'whatsapp','evidence_package',packageId,'failed','WhatsApp review notification delivery failed');
+    return 'failed';
+  }
+}
+function whatsappMessageText(message: any): string {
+  if (message?.type === 'text') return String(message.text?.body ?? '').trim();
+  if (message?.type === 'interactive') return String(message.interactive?.button_reply?.id ?? message.interactive?.list_reply?.id ?? message.interactive?.button_reply?.title ?? message.interactive?.list_reply?.title ?? '').trim();
+  if (message?.type === 'button') return String(message.button?.text ?? message.button?.payload ?? '').trim();
+  return '';
+}
+function whatsappTaskMatches(task: any, agent: any) {
+  return task?.agentId === agent.unique_agent_id || task?.assignedAgent === agent.name || task?.agentName === agent.name;
+}
+async function loadWhatsAppTasks(db: D1Database, agent: any) {
+  const rows = await db.prepare("SELECT id,value_json FROM app_records WHERE collection='tasks' ORDER BY created_at DESC LIMIT 500").all<any>();
+  return (rows.results ?? []).flatMap((row: any) => {
+    try {
+      const value = JSON.parse(row.value_json);
+      return whatsappTaskMatches(value, agent) && value.done !== true && value.status !== 'cancelled' ? [{ id: row.id, ...value }] : [];
+    } catch { return []; }
+  }).slice(0,10);
+}
 const nigerianStates = new Set(['Abia','Adamawa','Akwa Ibom','Anambra','Bauchi','Bayelsa','Benue','Borno','Cross River','Delta','Ebonyi','Edo','Ekiti','Enugu','FCT','Gombe','Imo','Jigawa','Kaduna','Kano','Katsina','Kebbi','Kogi','Kwara','Lagos','Nasarawa','Niger','Ogun','Ondo','Osun','Oyo','Plateau','Rivers','Sokoto','Taraba','Yobe','Zamfara']);
 const allowedCollections = new Set(['agents','farmers','tasks','broadcasts','replies','harvests','verifications','farmlands','satellite_checks','deliveries','payments','complaints','next_season','visits','programs','agreements','opportunities','waitlist','gis_checks','settings','aggregators']);
 const toB64Url = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
@@ -49,7 +140,8 @@ async function verifyPassword(password: string, salt: string, expected: string) 
 }
 async function sessionUser(c: any) {
   const header = c.req.header('authorization') ?? '';
-  const token = header.startsWith('Bearer ') ? header.slice(7) : '';
+  const cookies = Object.fromEntries((c.req.header('cookie') ?? '').split(';').map((part: string) => { const index = part.indexOf('='); return index < 0 ? ['', ''] : [part.slice(0, index).trim(), part.slice(index + 1).trim()]; }));
+  const token = header.startsWith('Bearer ') ? header.slice(7) : (cookies['__Host-faaas_session'] ?? '');
   if (!token || token.length > 128) return null;
   const tokenHash = await sha256(token), now = new Date().toISOString();
   const hq = await c.env.DB.prepare('SELECT u.id,u.email,u.role,NULL AS agent_id FROM app_sessions s JOIN app_users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>? AND u.active=1').bind(tokenHash, now).first();
@@ -57,7 +149,8 @@ async function sessionUser(c: any) {
   const agent = await c.env.DB.prepare('SELECT u.id,u.email,\'agent\' AS role,u.agent_id FROM agent_sessions s JOIN agent_auth_users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>? AND u.active=1').bind(tokenHash, now).first();
   if (agent) return agent;
   const aggregator = await c.env.DB.prepare('SELECT u.id,u.email,\'aggregator\' AS role,u.aggregator_id FROM aggregator_sessions s JOIN aggregator_auth_users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>? AND u.active=1').bind(tokenHash, now).first();
-  return aggregator;
+  if (aggregator) return aggregator;
+  return null;
 }
 
 app.get('/health', c => json({ ok: true, service: 'faaas-api', model_version: c.env.MODEL_VERSION }));
@@ -94,6 +187,8 @@ app.post('/auth/login', async c => {
     await c.env.DB.prepare('INSERT INTO app_login_attempts(attempt_key,attempts,locked_until) VALUES(?,?,?) ON CONFLICT(attempt_key) DO UPDATE SET attempts=excluded.attempts,locked_until=excluded.locked_until,updated_at=CURRENT_TIMESTAMP').bind(attemptKey,count,lockedUntil).run();
     return c.json({ error: lockedUntil ? 'too_many_attempts' : 'invalid_credentials' }, lockedUntil ? 429 : 401);
   }
+
+
   await c.env.DB.prepare('DELETE FROM app_login_attempts WHERE attempt_key=?').bind(attemptKey).run();
   const tokenBytes = crypto.getRandomValues(new Uint8Array(32));
   const token = toB64Url(tokenBytes), expires = new Date(Date.now() + 8 * 60 * 60 * 1000).toISOString();
@@ -101,7 +196,11 @@ app.post('/auth/login', async c => {
   if (user.role === 'agent') await c.env.DB.prepare('INSERT INTO agent_sessions(token_hash,user_id,expires_at) VALUES(?,?,?)').bind(tokenHash, user.id, expires).run();
   else if (user.role === 'aggregator') await c.env.DB.prepare('INSERT INTO aggregator_sessions(token_hash,user_id,expires_at) VALUES(?,?,?)').bind(tokenHash, user.id, expires).run();
   else await c.env.DB.prepare('INSERT INTO app_sessions(token_hash,user_id,expires_at) VALUES(?,?,?)').bind(tokenHash, user.id, expires).run();
-  return c.json({ token, expires_at: expires, user: { id: user.id, email: user.email, role: user.role, agent_id: user.agent_id ?? null, aggregator_id: user.aggregator_id ?? null } });
+  const cookieName = '__Host-faaas_session';
+  const cookieSession = user.role === 'agent' || (body?.session_mode === 'cookie' && Boolean(cookieName));
+  if (cookieSession) c.header('Set-Cookie', `${cookieName}=${token}; Path=/; Max-Age=28800; HttpOnly; Secure; SameSite=None`);
+  const account = { id: user.id, email: user.email, role: user.role, agent_id: user.agent_id ?? null, aggregator_id: user.aggregator_id ?? null };
+  return cookieSession ? c.json({ expires_at: expires, user: account }) : c.json({ token, expires_at: expires, user: account });
 });
 app.get('/auth/me', async c => {
   const user = await sessionUser(c);
@@ -109,16 +208,79 @@ app.get('/auth/me', async c => {
 });
 app.post('/auth/logout', async c => {
   const header = c.req.header('authorization') ?? '';
-  const token = header.startsWith('Bearer ') ? header.slice(7) : '';
+  const cookiePair = (c.req.header('cookie') ?? '').split(';').map((part: string) => part.trim()).find((part: string) => part.startsWith('__Host-faaas_session=')) ?? '';
+  const cookieName = cookiePair ? cookiePair.slice(0, cookiePair.indexOf('=')) : '';
+  const cookieToken = cookiePair ? cookiePair.slice(cookiePair.indexOf('=') + 1) : '';
+  const token = header.startsWith('Bearer ') ? header.slice(7) : cookieToken;
   if (token) {
     const tokenHash = await sha256(token);
     await c.env.DB.batch([
       c.env.DB.prepare('DELETE FROM app_sessions WHERE token_hash=?').bind(tokenHash),
       c.env.DB.prepare('DELETE FROM agent_sessions WHERE token_hash=?').bind(tokenHash),
-      c.env.DB.prepare('DELETE FROM aggregator_sessions WHERE token_hash=?').bind(tokenHash)
+      c.env.DB.prepare('DELETE FROM aggregator_sessions WHERE token_hash=?').bind(tokenHash),
     ]);
   }
+  if (cookieName) c.header('Set-Cookie', '__Host-faaas_session=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None');
   return c.json({ ok: true });
+});
+
+const agentResetMessage = 'If an active agent account matches that email, password reset instructions will be sent shortly.';
+app.post('/auth/agent/password-reset/request', async c => {
+  let body: any;
+  try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
+  const email = typeof body?.email === 'string' ? body.email.trim().toLowerCase() : '';
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length > 254) return c.json({ error: 'invalid_email', message: 'Enter the email address used for your agent account.' }, 400);
+  if (!c.env.RESEND_API_KEY || !c.env.RESET_EMAIL_FROM || !c.env.PUBLIC_WEB_URL) return c.json({ error: 'password_reset_unavailable', message: 'Password reset email is temporarily unavailable. Contact FAaaS Main Office for help.' }, 503);
+  const ip = c.req.header('cf-connecting-ip') ?? 'unknown';
+  for (const key of [await sha256(`agent-reset-ip:${ip}`), await sha256(`agent-reset-email:${email}`)]) {
+    const row = await c.env.DB.prepare(`INSERT INTO agent_password_reset_limits(limiter_key,request_count,window_started_at) VALUES(?,1,CURRENT_TIMESTAMP)
+      ON CONFLICT(limiter_key) DO UPDATE SET request_count=CASE WHEN datetime(window_started_at,'+1 hour')<=datetime('now') THEN 1 ELSE request_count+1 END,
+      window_started_at=CASE WHEN datetime(window_started_at,'+1 hour')<=datetime('now') THEN CURRENT_TIMESTAMP ELSE window_started_at END RETURNING request_count`).bind(key).first<any>();
+    if (Number(row?.request_count ?? 0) > 5) return c.json({ error: 'too_many_requests', message: 'Too many reset requests. Wait an hour and try again.' }, 429);
+  }
+  const account = await c.env.DB.prepare('SELECT id,agent_id FROM agent_auth_users WHERE email=? COLLATE NOCASE AND active=1').bind(email).first<any>();
+  if (!account) return c.json({ message: agentResetMessage }, 202);
+  const raw = toB64Url(crypto.getRandomValues(new Uint8Array(32)));
+  const tokenHash = await sha256(raw), resetId = id(), expires = new Date(Date.now() + 30 * 60 * 1000).toISOString();
+  await c.env.DB.batch([
+    c.env.DB.prepare('DELETE FROM agent_password_resets WHERE user_id=? AND consumed_at IS NULL').bind(account.id),
+    c.env.DB.prepare('INSERT INTO agent_password_resets(id,user_id,token_hash,expires_at) VALUES(?,?,?,?)').bind(resetId, account.id, tokenHash, expires)
+  ]);
+  const resetUrl = `${c.env.PUBLIC_WEB_URL.replace(/\/$/, '')}/agent/reset-password/?token=${encodeURIComponent(raw)}`;
+  const textBody = `A password reset was requested for your FAaaS agent account. This link expires in 30 minutes: ${resetUrl}\n\nIf you did not request this, you can ignore this email.`;
+  let emailSent = false;
+  try {
+    const emailResponse = await fetch('https://api.resend.com/emails', { method: 'POST', headers: { authorization: `Bearer ${c.env.RESEND_API_KEY}`, 'content-type': 'application/json' }, body: JSON.stringify({ from: c.env.RESET_EMAIL_FROM, to: [email], subject: 'Reset your FAaaS agent password', text: textBody, html: `<p>A password reset was requested for your FAaaS agent account.</p><p><a href="${resetUrl}">Reset your password</a></p><p>This link expires in 30 minutes. If you did not request this, you can ignore this email.</p>` }) });
+    emailSent = emailResponse.ok;
+  } catch { emailSent = false; }
+  if (!emailSent) {
+    await c.env.DB.prepare('DELETE FROM agent_password_resets WHERE id=?').bind(resetId).run();
+    return c.json({ message: agentResetMessage }, 202);
+  }
+  return c.json({ message: agentResetMessage }, 202);
+});
+
+app.post('/auth/agent/password-reset/complete', async c => {
+  let body: any;
+  try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
+  const token = typeof body?.token === 'string' ? body.token : '';
+  const password = typeof body?.password === 'string' ? body.password : '';
+  if (token.length < 40 || token.length > 128 || password.length < 14 || password.length > 1024) return c.json({ error: 'invalid_reset', message: 'Use a valid reset link and a password with at least 14 characters.' }, 400);
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+  const hash = new Uint8Array(await crypto.subtle.deriveBits({ name: 'PBKDF2', hash: 'SHA-256', salt, iterations: 100000 }, key, 256));
+  const tokenHash = await sha256(token), saltText = toB64Url(salt), hashText = toB64Url(hash), now = new Date().toISOString();
+  const result = await c.env.DB.batch([
+    c.env.DB.prepare(`UPDATE agent_auth_users SET password_salt=?,password_hash=?,updated_at=CURRENT_TIMESTAMP
+      WHERE id=(SELECT user_id FROM agent_password_resets WHERE token_hash=? AND consumed_at IS NULL AND expires_at>?) AND active=1`).bind(saltText, hashText, tokenHash, now),
+    c.env.DB.prepare('DELETE FROM agent_sessions WHERE user_id=(SELECT user_id FROM agent_password_resets WHERE token_hash=?)').bind(tokenHash),
+    c.env.DB.prepare('UPDATE agent_password_resets SET consumed_at=CURRENT_TIMESTAMP WHERE token_hash=? AND consumed_at IS NULL AND expires_at>?').bind(tokenHash, now)
+  ]);
+  if (!Number(result[0]?.meta?.changes ?? 0)) return c.json({ error: 'invalid_reset', message: 'This reset link is invalid, expired, or already used. Request a new one.' }, 400);
+  const resetUser = await c.env.DB.prepare('SELECT u.id,u.email,u.agent_id FROM agent_auth_users u JOIN agent_password_resets r ON r.user_id=u.id WHERE r.token_hash=?').bind(tokenHash).first<any>();
+  await writeAudit(c.env.DB, { id: resetUser.id, email: resetUser.email, role: 'agent', agent_id: resetUser.agent_id }, 'agent.password_reset', 'agent', resetUser.agent_id, {});
+  c.header('Set-Cookie', '__Host-faaas_session=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None');
+  return c.json({ ok: true, message: 'Password updated. Sign in with your new password.' });
 });
 
 app.post('/v1/aggregators/:aggregator_id/credentials', async c => {
@@ -153,34 +315,11 @@ app.post('/v1/aggregators/:aggregator_id/credentials', async c => {
 app.get('/aggregator/dashboard', async c => {
   const user = await sessionUser(c);
   if (!user || user.role !== 'aggregator' || !user.aggregator_id) return c.json({ error: 'unauthorized' }, 401);
+  if (!(await featureEnabled(c.env,'BUYER_BATCH_RELEASE_ENABLED'))) return c.json({ error: 'buyer_batch_release_paused', message: 'Bulk buyer supply access is paused by Main Office.' }, 503);
   const aggregator = await c.env.DB.prepare("SELECT id,value_json FROM app_records WHERE collection='aggregators' AND id=?").bind(user.aggregator_id).first<any>();
   if (!aggregator) return c.json({ error: 'aggregator_not_found' }, 404);
-  const rows = await c.env.DB.prepare("SELECT id,value_json,created_at FROM app_records WHERE collection='deliveries' AND json_extract(value_json,'$.aggregatorId')=? ORDER BY created_at DESC LIMIT 500").bind(user.aggregator_id).all<any>();
-  const paymentRows = await c.env.DB.prepare("SELECT id,value_json FROM app_records WHERE collection='payments' ORDER BY created_at DESC LIMIT 1000").all<any>();
-  const payments = paymentRows.results.map((row: any) => ({ id: row.id, ...JSON.parse(row.value_json) }));
-  const deliveries = rows.results.map((row: any) => {
-    const value = JSON.parse(row.value_json);
-    const payment = payments.find((item: any) => item.deliveryId === row.id);
-    return stripAggregatorPrivateFields({ id: row.id, ...value, payment: payment ? { status: payment.status, grossAmount: payment.grossAmount, farmerShare: payment.farmerShare, faaasCommission: payment.faaasCommission, paidAt: payment.paidAt } : null });
-  });
-  return c.json({ aggregator: { id: aggregator.id, ...JSON.parse(aggregator.value_json) }, summary: { deliveries: deliveries.length, received_kg: deliveries.filter((item: any) => ['Received','Confirmed'].includes(item.status)).reduce((sum: number,item: any) => sum + Number(item.quantityKg || 0),0), payment_pending: deliveries.filter((item: any) => item.payment?.status !== 'Paid').length }, deliveries });
-});
-
-app.post('/aggregator/deliveries/:delivery_id/decision', async c => {
-  const user = await sessionUser(c);
-  if (!user || user.role !== 'aggregator' || !user.aggregator_id) return c.json({ error: 'unauthorized' }, 401);
-  let body: any;
-  try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
-  if (!['Confirmed','Issue flagged'].includes(body?.status)) return c.json({ error: 'invalid_status' }, 400);
-  const row = await c.env.DB.prepare("SELECT id,value_json FROM app_records WHERE collection='deliveries' AND id=?").bind(c.req.param('delivery_id')).first<any>();
-  if (!row) return c.json({ error: 'not_found' }, 404);
-  const value = JSON.parse(row.value_json);
-  if (value.aggregatorId !== user.aggregator_id) return c.json({ error: 'delivery_out_of_scope' }, 403);
-  if (value.status !== 'Received' && value.status !== 'Confirmed' && value.status !== 'Issue flagged') return c.json({ error: 'delivery_not_reviewable' }, 409);
-  const detail = typeof body.detail === 'string' ? body.detail.trim().slice(0,500) : '';
-  const updated = { ...value, status: body.status, aggregatorDecision: body.status, aggregatorDecisionAt: new Date().toISOString(), aggregatorNote: detail };
-  await c.env.DB.prepare("UPDATE app_records SET value_json=?,updated_at=CURRENT_TIMESTAMP WHERE collection='deliveries' AND id=?").bind(JSON.stringify(updated),row.id).run();
-  return c.json({ id: row.id, status: body.status });
+  const details = stripAggregatorPrivateFields(JSON.parse(aggregator.value_json));
+  return c.json({ aggregator: { id: aggregator.id, name: details.name ?? null, state: details.state ?? null, lga: details.lga ?? null }, supply_access: 'foundation_only' });
 });
 
 app.get('/agent/dashboard', async c => {
@@ -188,7 +327,7 @@ app.get('/agent/dashboard', async c => {
   if (!user || user.role !== 'agent' || !user.agent_id) return c.json({ error: 'unauthorized' }, 401);
   const agent = await c.env.DB.prepare('SELECT id,name,unique_agent_id,phone,community,lga,state FROM agents WHERE id=?').bind(user.agent_id).first<any>();
   if (!agent) return c.json({ error: 'agent_not_found' }, 404);
-  const [farmers, plots, tasks, correctionTasks, applications] = await Promise.all([
+  const [farmers, plots, tasks, correctionTasks, applications, whatsappIdentity] = await Promise.all([
     c.env.DB.prepare(`SELECT f.id,f.name,f.phone,f.community,f.lga,f.state,f.profile_json,COUNT(p.id) AS plot_count
       FROM farmers f LEFT JOIN plots p ON p.farmer_id=f.id AND p.agent_id=?
       WHERE f.agent_id=? GROUP BY f.id ORDER BY f.name LIMIT 500`).bind(user.agent_id,user.agent_id).all<any>(),
@@ -204,16 +343,499 @@ app.get('/agent/dashboard', async c => {
     c.env.DB.prepare(`SELECT t.id,t.job_id,t.plot_id,t.farmer_id,t.title,t.reason,t.status,t.created_at,t.updated_at,f.name AS farmer_name,p.declared_crop,p.community,
       (SELECT COUNT(*) FROM correction_pins cp WHERE cp.review_id=t.review_id AND cp.required=1 AND cp.status IN ('waiting','sent_back','checking')) AS open_pins
       FROM agent_correction_tasks t JOIN farmers f ON f.id=t.farmer_id JOIN plots p ON p.id=t.plot_id WHERE t.agent_id=? AND t.status IN ('open','in_progress') ORDER BY t.updated_at DESC LIMIT 200`).bind(user.agent_id).all<any>(),
-    c.env.DB.prepare(`SELECT id,status,profile_json,postcode,postcode_result_json,created_at FROM farmer_applications WHERE agent_id=? ORDER BY created_at DESC LIMIT 200`).bind(user.agent_id).all<any>()
+    c.env.DB.prepare(`SELECT id,status,profile_json,postcode,postcode_result_json,created_at FROM farmer_applications WHERE agent_id=? ORDER BY created_at DESC LIMIT 200`).bind(user.agent_id).all<any>(),
+    c.env.DB.prepare("SELECT phone_e164,status,linked_at FROM whatsapp_identities WHERE agent_id=?").bind(user.agent_id).first<any>()
   ]);
   const farmerRecords = farmers.results.map((row: any) => ({ id: row.id, name: row.name, phone: maskPhone(row.phone), community: row.community, lga: row.lga, state: row.state, plot_count: Number(row.plot_count) }));
   const plotRecords = plots.results.map((row: any) => ({ id: row.id, farmer_id: row.farmer_id, farmer_name: row.farmer_name, crop: row.declared_crop, claimed_area_ha: row.claimed_area_ha, community: row.community, profile: row.profile_json ? JSON.parse(row.profile_json) : {}, latest_job_id: row.latest_job_id, latest_job_status: row.latest_job_status, latest_review_state: row.latest_review_state, review_flags: row.latest_flags_json ? JSON.parse(row.latest_flags_json) : [] }));
   const taskRecords = tasks.results.map((row: any) => ({ id: row.id, ...JSON.parse(row.value_json) }));
   const farmerApplications = applications.results.map((row: any) => ({ id: row.id, status: row.status, profile: JSON.parse(row.profile_json), postcode: row.postcode, postcode_result: row.postcode_result_json ? JSON.parse(row.postcode_result_json) : null, created_at: row.created_at }));
-  return c.json({ agent, summary: { farmers: farmerRecords.length, plots: plotRecords.length, tasks: taskRecords.length + correctionTasks.results.length, applications: farmerApplications.filter((row: any) => row.status === 'pending').length, claimed_area_ha: plotRecords.reduce((sum: number, plot: any) => sum + Number(plot.claimed_area_ha || 0), 0) }, farmers: farmerRecords, plots: plotRecords, tasks: taskRecords, correction_tasks: correctionTasks.results, farmer_applications: farmerApplications });
+  return c.json({ agent, whatsapp: { linked: whatsappIdentity?.status === 'linked', status: whatsappIdentity?.status ?? 'unlinked', phone: whatsappIdentity?.phone_e164 ? maskPhone(whatsappIdentity.phone_e164) : null, linked_at: whatsappIdentity?.linked_at ?? null }, summary: { farmers: farmerRecords.length, plots: plotRecords.length, tasks: taskRecords.length + correctionTasks.results.length, applications: farmerApplications.filter((row: any) => row.status === 'pending').length, claimed_area_ha: plotRecords.reduce((sum: number, plot: any) => sum + Number(plot.claimed_area_ha || 0), 0) }, farmers: farmerRecords, plots: plotRecords, tasks: taskRecords, correction_tasks: correctionTasks.results, farmer_applications: farmerApplications });
+});
+
+app.get('/v1/agent/whatsapp-link', async c => {
+  const user = await sessionUser(c);
+  if (!user || user.role !== 'agent' || !user.agent_id) return c.json({ error: 'unauthorized' }, 401);
+  const identity = await c.env.DB.prepare("SELECT phone_e164,status,linked_at FROM whatsapp_identities WHERE agent_id=?").bind(user.agent_id).first<any>();
+  return c.json({ linked: identity?.status === 'linked', status: identity?.status ?? 'unlinked', phone: identity?.phone_e164 ? maskPhone(identity.phone_e164) : null, linked_at: identity?.linked_at ?? null });
+});
+
+app.post('/v1/agent/whatsapp-link', async c => {
+  const user = await sessionUser(c);
+  if (!user || user.role !== 'agent' || !user.agent_id) return c.json({ error: 'unauthorized' }, 401);
+  if (!(await featureEnabled(c.env,'AGENT_WHATSAPP_INTAKE_ENABLED'))) return c.json({ error: 'whatsapp_intake_paused', message: 'FAaaS WhatsApp intake is paused for maintenance. Main Office will tell you when to continue.' }, 503);
+  const agent = await c.env.DB.prepare('SELECT id,phone FROM agents WHERE id=?').bind(user.agent_id).first<any>();
+  const phone = canonicalPhone(String(agent?.phone ?? ''));
+  const businessNumber = toWhatsAppNumber(String(c.env.WHATSAPP_PUBLIC_NUMBER ?? ''));
+  if (!agent || !phone || !businessNumber) return c.json({ error: 'whatsapp_link_unavailable' }, 503);
+  const previous = await c.env.DB.prepare("SELECT COUNT(*) AS count FROM whatsapp_link_challenges WHERE agent_id=? AND created_at>=datetime('now','-1 hour')").bind(user.agent_id).first<any>();
+  if (Number(previous?.count ?? 0) >= 5) return c.json({ error: 'whatsapp_link_rate_limited' }, 429);
+  const bytes = crypto.getRandomValues(new Uint8Array(9));
+  const code = hex(bytes).toUpperCase();
+  const expiresAt = new Date(Date.now() + 10 * 60_000).toISOString();
+  await c.env.DB.prepare('INSERT INTO whatsapp_link_challenges(id,agent_id,code_hash,expires_at) VALUES(?,?,?,?)').bind(id(), user.agent_id, await sha256(code), expiresAt).run();
+  const text = encodeURIComponent(`LINK AGENT ${code}`);
+  return c.json({ expires_at: expiresAt, link: `https://wa.me/${businessNumber}?text=${text}` });
+});
+
+app.post('/v1/agent/visits', async c => {
+  const user = await sessionUser(c);
+  if (!user || user.role !== 'agent' || !user.agent_id) return c.json({ error: 'unauthorized' }, 401);
+  if (!(await featureEnabled(c.env,'EVIDENCE_SUBMISSION_ENABLED'))) return c.json({ error: 'evidence_intake_paused', message: 'FAaaS evidence intake is paused for maintenance. Your already saved photos are safe. Main Office will tell you when to continue.' }, 503);
+  let body: any;
+  try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
+  const taskRef = typeof body?.task_ref === 'string' ? body.task_ref.trim() : '';
+  const farmerId = typeof body?.farmer_id === 'string' ? body.farmer_id.trim() : '';
+  const plotId = typeof body?.plot_id === 'string' ? body.plot_id.trim() : '';
+  if (!taskRef || !farmerId || !plotId) return c.json({ error: 'task_farmer_plot_required' }, 400);
+  const [agent, farmer, plot, task] = await Promise.all([
+    c.env.DB.prepare('SELECT id,name,unique_agent_id FROM agents WHERE id=?').bind(user.agent_id).first<any>(),
+    c.env.DB.prepare('SELECT id,agent_id,name,profile_json FROM farmers WHERE id=?').bind(farmerId).first<any>(),
+    c.env.DB.prepare('SELECT id,farmer_id,agent_id FROM plots WHERE id=?').bind(plotId).first<any>(),
+    c.env.DB.prepare("SELECT id,value_json FROM app_records WHERE collection='tasks' AND id=?").bind(taskRef).first<any>()
+  ]);
+  if (!agent || !farmer || !plot || plot.farmer_id !== farmerId || farmer.agent_id !== user.agent_id || plot.agent_id !== user.agent_id) return c.json({ error: 'field_scope_mismatch' }, 403);
+  if (!task) return c.json({ error: 'task_not_found' }, 404);
+  let taskValue: any;
+  try { taskValue = JSON.parse(task.value_json); } catch { return c.json({ error: 'task_invalid' }, 409); }
+  const assigned = taskValue.agentId === agent.unique_agent_id || taskValue.assignedAgent === agent.name || taskValue.agentName === agent.name;
+  if (!assigned || taskValue.done === true || taskValue.status === 'cancelled') return c.json({ error: 'task_not_assigned_or_open' }, 403);
+  const prior = await c.env.DB.prepare("SELECT id,state FROM field_visits WHERE agent_id=? AND task_ref=? AND state='in_progress' ORDER BY created_at DESC LIMIT 1").bind(user.agent_id, taskRef).first<any>();
+  if (prior) {
+    const priorPackage = await c.env.DB.prepare("SELECT id FROM evidence_packages WHERE visit_id=? AND status='draft' ORDER BY version DESC LIMIT 1").bind(prior.id).first<any>();
+    const linked = await c.env.DB.prepare("SELECT id FROM whatsapp_identities WHERE agent_id=? AND status='linked'").bind(user.agent_id).first<any>();
+    if (linked && priorPackage) await c.env.DB.prepare("UPDATE whatsapp_sessions SET visit_id=?,package_id=?,farmer_id=?,plot_id=?,task_ref=?,state='collecting_location',context_json='{}',expires_at=datetime('now','+6 hours'),updated_at=CURRENT_TIMESTAMP WHERE identity_id=?").bind(prior.id,priorPackage.id,farmerId,plotId,taskRef,linked.id).run();
+    return c.json({ visit_id: prior.id, package_id: priorPackage?.id ?? null, status: 'resumed' }, 200);
+  }
+  const visitId = id(), packageId = id();
+  await c.env.DB.batch([
+    c.env.DB.prepare('INSERT INTO field_visits(id,agent_id,farmer_id,plot_id,task_ref) VALUES(?,?,?,?,?)').bind(visitId,user.agent_id,farmerId,plotId,taskRef),
+    c.env.DB.prepare('INSERT INTO evidence_packages(id,visit_id,agent_id,farmer_id,plot_id,task_ref) VALUES(?,?,?,?,?,?)').bind(packageId,visitId,user.agent_id,farmerId,plotId,taskRef),
+    c.env.DB.prepare("INSERT INTO evidence_package_events(id,package_id,actor_id,actor_role,action,details_json) VALUES(?,?,?,'agent','visit_started','{}')").bind(id(),packageId,user.id)
+  ]);
+  const linked = await c.env.DB.prepare("SELECT id FROM whatsapp_identities WHERE agent_id=? AND status='linked'").bind(user.agent_id).first<any>();
+  if (linked) {
+    let farmerProfile: any = {}; try { farmerProfile = JSON.parse(farmer.profile_json || '{}'); } catch {}
+    await c.env.DB.prepare("UPDATE whatsapp_sessions SET visit_id=?,package_id=?,farmer_id=?,plot_id=?,task_ref=?,state='collecting_location',context_json=?,expires_at=datetime('now','+6 hours'),updated_at=CURRENT_TIMESTAMP WHERE identity_id=?")
+      .bind(visitId,packageId,farmerId,plotId,taskRef,JSON.stringify({ farmer_code: farmerProfile.farmer_code || farmerProfile.farmerId || 'Assigned farmer', task_title: taskValue.title || taskValue.type || 'Farm visit' }),linked.id).run();
+  }
+  return c.json({ visit_id: visitId, package_id: packageId, status: 'in_progress' }, 201);
+});
+
+app.post('/v1/agent/visits/:visit_id/location-pins', async c => {
+  const user = await sessionUser(c);
+  if (!user || user.role !== 'agent' || !user.agent_id) return c.json({ error: 'unauthorized' }, 401);
+  if (!(await featureEnabled(c.env,'EVIDENCE_SUBMISSION_ENABLED'))) return c.json({ error: 'evidence_intake_paused', message: 'FAaaS evidence intake is paused for maintenance. Your already saved photos are safe. Main Office will tell you when to continue.' }, 503);
+  let body: any;
+  try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
+  const longitude = Number(body?.longitude), latitude = Number(body?.latitude);
+  const requestedLabel = body?.label == null || body.label === '' ? null : String(body.label).toLowerCase();
+  if (!Number.isFinite(longitude) || longitude < -180 || longitude > 180 || !Number.isFinite(latitude) || latitude < -90 || latitude > 90) return c.json({ error: 'location_invalid' }, 400);
+  if (requestedLabel !== null && !['centre','boundary','issue'].includes(requestedLabel)) return c.json({ error: 'location_label_invalid' }, 400);
+  const visit = await c.env.DB.prepare("SELECT id,agent_id,farmer_id,plot_id FROM field_visits WHERE id=? AND state='in_progress'").bind(c.req.param('visit_id')).first<any>();
+  if (!visit) return c.json({ error: 'visit_not_found' }, 404);
+  if (visit.agent_id !== user.agent_id) return c.json({ error: 'visit_out_of_scope' }, 403);
+  const packageRow = await c.env.DB.prepare("SELECT id,model_job_id FROM evidence_packages WHERE visit_id=? AND status='draft' ORDER BY version DESC LIMIT 1").bind(visit.id).first<any>();
+  if (!packageRow) return c.json({ error: 'draft_package_not_found' }, 409);
+  const saved = await c.env.DB.prepare('SELECT COUNT(*) AS count FROM visit_location_pins WHERE visit_id=?').bind(visit.id).first<any>();
+  const label = requestedLabel ?? defaultLocationLabel(Number(saved?.count ?? 0));
+  const pinId = id();
+  await c.env.DB.prepare('INSERT INTO visit_location_pins(id,visit_id,package_id,agent_id,farmer_id,plot_id,longitude,latitude,label,label_source,captured_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
+    .bind(pinId,visit.id,packageRow.id,visit.agent_id,visit.farmer_id,visit.plot_id,longitude,latitude,label,requestedLabel ? 'agent' : 'default',new Date().toISOString()).run();
+  await c.env.DB.prepare("INSERT INTO evidence_package_events(id,package_id,actor_id,actor_role,action,details_json) VALUES(?,?,?,'agent','location_pin_saved',?)")
+    .bind(id(),packageRow.id,user.id,JSON.stringify({ label, label_source: requestedLabel ? 'agent' : 'default' })).run();
+  return c.json({ pin_id: pinId, saved: true, label, label_source: requestedLabel ? 'agent' : 'default' }, 201);
+});
+
+app.patch('/v1/field-visits/:visit_id/location-pins/:pin_id/label', async c => {
+  const user = await sessionUser(c);
+  if (!user || !['agent','hq'].includes(user.role)) return c.json({ error: 'unauthorized' }, 401);
+  let body: any;
+  try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
+  const label = typeof body?.label === 'string' ? body.label.toLowerCase() : '';
+  if (!['centre','boundary','issue'].includes(label)) return c.json({ error: 'location_label_invalid' }, 400);
+  const pin = await c.env.DB.prepare(`SELECT p.id,p.package_id,p.agent_id,p.label,p.label_source,ep.status AS package_status,
+      (SELECT id FROM evidence_packages WHERE visit_id=p.visit_id AND status='draft' ORDER BY version DESC LIMIT 1) AS active_package_id
+    FROM visit_location_pins p JOIN evidence_packages ep ON ep.id=p.package_id WHERE p.id=? AND p.visit_id=?`).bind(c.req.param('pin_id'),c.req.param('visit_id')).first<any>();
+  if (!pin) return c.json({ error: 'pin_not_found' }, 404);
+  if (user.role === 'agent' && (pin.agent_id !== user.agent_id || pin.package_status !== 'draft' || pin.active_package_id !== pin.package_id)) return c.json({ error: 'pin_out_of_scope_or_immutable' }, 403);
+  const reason = typeof body?.reason === 'string' ? body.reason.trim().slice(0,500) : '';
+  if (user.role === 'hq' && reason.length < 10) return c.json({ error: 'main_office_correction_reason_required' }, 422);
+  const source = user.role === 'hq' ? 'main_office' : 'agent';
+  await c.env.DB.prepare('UPDATE visit_location_pins SET label=?,label_source=?,label_updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=?').bind(label,source,user.id,pin.id).run();
+  await c.env.DB.prepare('INSERT INTO evidence_package_events(id,package_id,actor_id,actor_role,action,details_json) VALUES(?,?,?,?,?,?)')
+    .bind(id(),pin.package_id,user.id,user.role,user.role === 'hq' ? 'location_label_corrected' : 'location_label_updated',JSON.stringify({ previous_label: pin.label, label, label_source: source, reason: user.role === 'hq' ? reason : null })).run();
+  await writeAudit(c.env.DB,user,user.role === 'hq' ? 'field_location_pin.label_corrected' : 'field_location_pin.label_updated','field_location_pin',pin.id,{ previous_label: pin.label, label, reason: user.role === 'hq' ? reason : null, package_id: pin.package_id });
+  return c.json({ pin_id: pin.id, label, label_source: source });
+});
+
+app.post('/v1/agent/visits/:visit_id/boundary-points', async c => {
+  const user = await sessionUser(c);
+  if (!user || user.role !== 'agent' || !user.agent_id) return c.json({ error: 'unauthorized' }, 401);
+  if (!(await featureEnabled(c.env,'EVIDENCE_SUBMISSION_ENABLED'))) return c.json({ error: 'evidence_intake_paused' }, 503);
+  let body: any;
+  try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
+  const longitude = Number(body?.longitude), latitude = Number(body?.latitude);
+  if (!Number.isFinite(longitude) || longitude < -180 || longitude > 180 || !Number.isFinite(latitude) || latitude < -90 || latitude > 90) return c.json({ error: 'location_invalid' }, 400);
+  const visit = await c.env.DB.prepare("SELECT id,agent_id FROM field_visits WHERE id=? AND state='in_progress'").bind(c.req.param('visit_id')).first<any>();
+  if (!visit) return c.json({ error: 'visit_not_found' }, 404);
+  if (visit.agent_id !== user.agent_id) return c.json({ error: 'visit_out_of_scope' }, 403);
+  const existing = await c.env.DB.prepare('SELECT id FROM field_boundary_points WHERE visit_id=? AND agent_id=? ORDER BY sequence DESC LIMIT 1').bind(visit.id,user.agent_id).first<any>();
+  const latest = existing ? await c.env.DB.prepare('SELECT sequence FROM field_boundary_points WHERE id=?').bind(existing.id).first<any>() : null;
+  const sequence = Number(latest?.sequence ?? 0) + 1;
+  const pointId = id();
+  await c.env.DB.prepare('INSERT INTO field_boundary_points(id,visit_id,agent_id,sequence,longitude,latitude,captured_at) VALUES(?,?,?,?,?,?,?)').bind(pointId,visit.id,user.agent_id,sequence,longitude,latitude,typeof body?.captured_at === 'string' && Number.isFinite(Date.parse(body.captured_at)) ? body.captured_at : new Date().toISOString()).run();
+  return c.json({ saved: true, point_id: pointId, sequence }, 201);
+});
+
+app.put('/v1/agent/visits/:visit_id/boundary-track', async c => {
+  const user = await sessionUser(c);
+  if (!user || user.role !== 'agent' || !user.agent_id) return c.json({ error: 'unauthorized' }, 401);
+  if (!(await featureEnabled(c.env,'EVIDENCE_SUBMISSION_ENABLED'))) return c.json({ error: 'evidence_intake_paused' }, 503);
+  let body: any;
+  try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
+  let geometry = body?.track ?? body?.geometry;
+  const visit = await c.env.DB.prepare("SELECT id,agent_id FROM field_visits WHERE id=? AND state='in_progress'").bind(c.req.param('visit_id')).first<any>();
+  if (!visit) return c.json({ error: 'visit_not_found' }, 404);
+  if (visit.agent_id !== user.agent_id) return c.json({ error: 'visit_out_of_scope' }, 403);
+  const packageRow = await c.env.DB.prepare("SELECT id,model_job_id FROM evidence_packages WHERE visit_id=? AND status='draft' ORDER BY version DESC LIMIT 1").bind(visit.id).first<any>();
+  if (!packageRow) return c.json({ error: 'draft_package_not_found' }, 409);
+  if (!geometry) {
+    const points = await c.env.DB.prepare('SELECT longitude,latitude FROM field_boundary_points WHERE visit_id=? AND agent_id=? ORDER BY sequence').bind(visit.id,user.agent_id).all<any>();
+    geometry = { type: 'LineString', coordinates: (points.results ?? []).map((point: any) => [point.longitude,point.latitude]) };
+  }
+  const result = walkedPolygon(geometry);
+  if (!result) return c.json({ error: 'boundary_track_invalid', message: 'Save at least three valid GPS points around the farm edge.' }, 422);
+  const status = polygonSource(true,Boolean(packageRow.model_job_id),false);
+  if (packageRow.model_job_id) await c.env.DB.prepare("UPDATE evidence_packages SET boundary_track_json=?,walked_area_ha=?,polygon_status=?,area_method='greenscape_model_with_walked_boundary_context',updated_at=CURRENT_TIMESTAMP WHERE id=?")
+    .bind(JSON.stringify(geometry),result.areaHa,status,packageRow.id).run();
+  else await c.env.DB.prepare("UPDATE evidence_packages SET boundary_track_json=?,walked_area_ha=?,polygon_geojson=?,area_estimate_ha=?,area_method='walked_boundary_track_geodesic_estimate',polygon_status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?")
+    .bind(JSON.stringify(geometry),result.areaHa,result.geojson,result.areaHa,status,packageRow.id).run();
+  await c.env.DB.prepare("INSERT INTO evidence_package_events(id,package_id,actor_id,actor_role,action,details_json) VALUES(?,?,?,'agent','walked_boundary_saved',?)")
+    .bind(id(),packageRow.id,user.id,JSON.stringify({ area_estimate_ha: result.areaHa, area_method: 'walked_boundary_track_geodesic_estimate', class_percentages: false })).run();
+  return c.json({ saved: true, polygon_status: status, walked_area_ha: result.areaHa, ...(packageRow.model_job_id ? {} : { area_estimate_ha: result.areaHa, area_method: 'walked_boundary_track_geodesic_estimate' }), class_percentages: null });
+});
+
+app.post('/v1/agent/visits/:visit_id/submit', async c => {
+  const user = await sessionUser(c);
+  if (!user || user.role !== 'agent' || !user.agent_id) return c.json({ error: 'unauthorized' }, 401);
+  if (!(await featureEnabled(c.env,'EVIDENCE_SUBMISSION_ENABLED'))) return c.json({ error: 'evidence_intake_paused', message: 'FAaaS evidence intake is paused for maintenance. Your already saved photos are safe. Main Office will tell you when to continue.' }, 503);
+  let body: any;
+  try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
+  const visit = await c.env.DB.prepare("SELECT id,agent_id,farmer_id,plot_id,task_ref FROM field_visits WHERE id=? AND state='in_progress'").bind(c.req.param('visit_id')).first<any>();
+  if (!visit) return c.json({ error: 'visit_not_found' }, 404);
+  if (visit.agent_id !== user.agent_id) return c.json({ error: 'visit_out_of_scope' }, 403);
+  const pkg = await c.env.DB.prepare("SELECT * FROM evidence_packages WHERE visit_id=? AND status='draft' ORDER BY version DESC LIMIT 1").bind(visit.id).first<any>();
+  if (!pkg) return c.json({ error: 'draft_package_not_found' }, 409);
+  const [pins, files] = await Promise.all([
+    c.env.DB.prepare('SELECT COUNT(*) AS count FROM visit_location_pins WHERE package_id=?').bind(pkg.id).first<any>(),
+    c.env.DB.prepare("SELECT category,COUNT(*) AS count FROM evidence_files WHERE package_id=? AND status='stored' GROUP BY category").bind(pkg.id).all<any>()
+  ]);
+  const counts = Object.fromEntries((files.results ?? []).map((row: any) => [row.category,Number(row.count)]));
+  const locationException = typeof body?.location_exception_reason === 'string' ? body.location_exception_reason.trim().slice(0,500) : '';
+  const requestReviewReason = typeof body?.request_review_reason === 'string' ? body.request_review_reason.trim().slice(0,500) : '';
+  const missing = [!Number(pins?.count ?? 0) && locationException.length < 10 ? 'location_or_exception' : '', !counts.wide ? 'wide_photo' : '', !counts.crop ? 'crop_photo' : '', !counts.boundary ? 'boundary_photo' : '', !String(pkg.note ?? '').trim() && !pkg.note_skipped ? 'note_or_skip' : ''].filter(Boolean);
+  if (missing.length && requestReviewReason.length < 10) return c.json({ error: 'evidence_incomplete', missing, message: 'Add the missing item or choose Request review and explain what could not be collected.' }, 422);
+  const hasTrack = Boolean(pkg.boundary_track_json);
+  const source = polygonSource(hasTrack, false, false);
+  const status = missing.length ? 'submitted' : 'submitted';
+  const statements = [
+    c.env.DB.prepare("UPDATE evidence_packages SET status=?,location_exception_reason=?,submission_exception=?,polygon_status=CASE WHEN polygon_status='not_measured' THEN ? ELSE polygon_status END,submitted_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='draft'").bind(status,locationException || null,requestReviewReason || null,source,pkg.id),
+    c.env.DB.prepare("UPDATE field_visits SET state='submitted',submitted_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=? AND state='in_progress'").bind(visit.id),
+    c.env.DB.prepare("INSERT INTO evidence_package_events(id,package_id,actor_id,actor_role,action,details_json) VALUES(?,?,?,'agent','package_submitted',?)").bind(id(),pkg.id,user.id,JSON.stringify({ missing, request_review: Boolean(missing.length), polygon_status: source }))
+  ];
+  await c.env.DB.batch(statements);
+  return c.json({ package_id: pkg.id, status: 'submitted', polygon_status: source, missing, main_office_review: true }, 202);
+});
+
+app.post('/v1/agent/evidence-packages/:package_id/continue-correction', async c => {
+  const user = await sessionUser(c);
+  if (!user || user.role !== 'agent' || !user.agent_id) return c.json({ error: 'unauthorized' }, 401);
+  if (!(await featureEnabled(c.env,'EVIDENCE_SUBMISSION_ENABLED'))) return c.json({ error: 'evidence_intake_paused' }, 503);
+  const original = await c.env.DB.prepare("SELECT * FROM evidence_packages WHERE id=? AND status='sent_back'").bind(c.req.param('package_id')).first<any>();
+  if (!original) return c.json({ error: 'correction_package_not_found' }, 404);
+  if (original.agent_id !== user.agent_id) return c.json({ error: 'package_out_of_scope' }, 403);
+  const version = Number(original.version) + 1, packageId = id();
+  const pins = await c.env.DB.prepare('SELECT * FROM visit_location_pins WHERE package_id=? ORDER BY created_at').bind(original.id).all<any>();
+  const files = await c.env.DB.prepare("SELECT * FROM evidence_files WHERE package_id=? AND status='stored' ORDER BY created_at").bind(original.id).all<any>();
+  const statements: D1PreparedStatement[] = [
+    c.env.DB.prepare(`INSERT INTO evidence_packages(id,visit_id,agent_id,farmer_id,plot_id,task_ref,version,supersedes_package_id,status,note,note_skipped,location_exception_reason,boundary_track_json,walked_area_ha,polygon_status,polygon_geojson,area_estimate_ha,area_method,class_percentages_json,model_job_id)
+      VALUES(?,?,?,?,?,?,?,?,'draft',?,?,?,?,?,?,?,?,?,?,?)`).bind(packageId,original.visit_id,original.agent_id,original.farmer_id,original.plot_id,original.task_ref,version,original.id,original.note,original.note_skipped,original.location_exception_reason,original.boundary_track_json,original.walked_area_ha,original.polygon_status,original.polygon_geojson,original.area_estimate_ha,original.area_method,original.class_percentages_json,original.model_job_id),
+    c.env.DB.prepare("UPDATE field_visits SET state='in_progress',updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(original.visit_id),
+    c.env.DB.prepare("INSERT INTO evidence_package_events(id,package_id,actor_id,actor_role,action,details_json) VALUES(?,?,?,'agent','correction_version_started',?)").bind(id(),packageId,user.id,JSON.stringify({ supersedes_package_id: original.id, version }))
+  ];
+  for (const pin of pins.results ?? []) statements.push(c.env.DB.prepare('INSERT INTO visit_location_pins(id,visit_id,package_id,agent_id,farmer_id,plot_id,longitude,latitude,label,label_source,captured_at,label_updated_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').bind(id(),pin.visit_id,packageId,pin.agent_id,pin.farmer_id,pin.plot_id,pin.longitude,pin.latitude,pin.label,pin.label_source,pin.captured_at,pin.label_updated_by));
+  for (const file of files.results ?? []) statements.push(c.env.DB.prepare('INSERT INTO evidence_files(id,package_id,visit_id,agent_id,farmer_id,plot_id,category,storage_key,sha256,byte_size,content_type,source,wa_media_id,captured_at,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(id(),packageId,file.visit_id,file.agent_id,file.farmer_id,file.plot_id,file.category,file.storage_key,file.sha256,file.byte_size,file.content_type,file.source,null,file.captured_at,file.status));
+  statements.push(c.env.DB.prepare("UPDATE whatsapp_sessions SET package_id=?,state='correction_collecting_photos',expires_at=datetime('now','+6 hours'),updated_at=CURRENT_TIMESTAMP WHERE agent_id=? AND visit_id=?").bind(packageId,user.agent_id,original.visit_id));
+  await c.env.DB.batch(statements);
+  return c.json({ package_id: packageId, visit_id: original.visit_id, version, status: 'draft', inherited_files: files.results?.length ?? 0, inherited_pins: pins.results?.length ?? 0 }, 201);
+});
+
+app.post('/v1/hq/evidence-packages/:package_id/manual-estimate', async c => {
+  const user = await sessionUser(c);
+  if (!user || user.role !== 'hq') return c.json({ error: 'unauthorized' }, 401);
+  let body: any;
+  try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
+  const areaHa = Number(body?.area_estimate_ha), method = typeof body?.area_method === 'string' ? body.area_method.trim().slice(0,120) : '';
+  const reason = typeof body?.reason === 'string' ? body.reason.trim().slice(0,500) : '';
+  if (!Number.isFinite(areaHa) || areaHa <= 0 || areaHa > 10000 || method.length < 3 || reason.length < 10) return c.json({ error: 'manual_estimate_invalid' }, 400);
+  const pkg = await c.env.DB.prepare("SELECT id,status FROM evidence_packages WHERE id=? AND status IN ('submitted','in_review')").bind(c.req.param('package_id')).first<any>();
+  if (!pkg) return c.json({ error: 'package_not_found' }, 404);
+  await c.env.DB.prepare("UPDATE evidence_packages SET polygon_status='manual_estimate',area_estimate_ha=?,area_method=?,updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(areaHa,method,pkg.id).run();
+  await c.env.DB.prepare("INSERT INTO evidence_package_events(id,package_id,actor_id,actor_role,action,details_json) VALUES(?,?,?,'hq','manual_estimate_recorded',?)").bind(id(),pkg.id,user.id,JSON.stringify({ area_estimate_ha: areaHa, area_method: method, reason })).run();
+  await writeAudit(c.env.DB,user,'evidence.manual_estimate_recorded','evidence_package',pkg.id,{ area_estimate_ha: areaHa, area_method: method, reason });
+  return c.json({ package_id: pkg.id, polygon_status: 'manual_estimate', area_estimate_ha: areaHa, area_method: method });
+});
+
+app.get('/v1/hq/evidence-packages', async c => {
+  const user = await sessionUser(c);
+  if (!user || user.role !== 'hq') return c.json({ error: 'unauthorized' }, 401);
+  const rows = await c.env.DB.prepare(`SELECT ep.*,f.name AS farmer_name,f.community AS farmer_community,p.declared_crop,p.community AS plot_community,a.name AS agent_name,a.unique_agent_id
+    FROM evidence_packages ep JOIN farmers f ON f.id=ep.farmer_id JOIN plots p ON p.id=ep.plot_id JOIN agents a ON a.id=ep.agent_id
+    WHERE ep.status IN ('submitted','in_review','sent_back','accepted') ORDER BY ep.submitted_at DESC,ep.created_at DESC LIMIT 300`).all<any>();
+  const packages = await Promise.all((rows.results ?? []).map(async (row: any) => {
+    const [pins,files,events] = await Promise.all([
+      c.env.DB.prepare('SELECT id,longitude,latitude,label,label_source,captured_at,created_at,updated_at FROM visit_location_pins WHERE package_id=? ORDER BY created_at').bind(row.id).all<any>(),
+      c.env.DB.prepare('SELECT id,category,sha256,byte_size,content_type,captured_at,status,created_at FROM evidence_files WHERE package_id=? ORDER BY created_at').bind(row.id).all<any>(),
+      c.env.DB.prepare('SELECT action,details_json,actor_role,created_at FROM evidence_package_events WHERE package_id=? ORDER BY created_at').bind(row.id).all<any>()
+    ]);
+    return { ...row, pins: pins.results, files: files.results, events: (events.results ?? []).map((event: any) => ({ ...event, details: JSON.parse(event.details_json || '{}'), details_json: undefined })) };
+  }));
+  return c.json({ packages });
+});
+
+app.get('/v1/hq/field-work-options', async c => {
+  const user = await sessionUser(c);
+  if (!user || user.role !== 'hq') return c.json({ error: 'unauthorized' }, 401);
+  const [agents,farmers,plots] = await Promise.all([
+    c.env.DB.prepare('SELECT a.id,a.name,a.unique_agent_id,a.community FROM agents a WHERE EXISTS(SELECT 1 FROM agent_auth_users u WHERE u.agent_id=a.id AND u.active=1) ORDER BY a.name LIMIT 500').all<any>(),
+    c.env.DB.prepare('SELECT id,agent_id,name,community FROM farmers ORDER BY name LIMIT 1000').all<any>(),
+    c.env.DB.prepare('SELECT id,farmer_id,agent_id,declared_crop,community FROM plots ORDER BY created_at DESC LIMIT 2000').all<any>()
+  ]);
+  return c.json({ agents: agents.results, farmers: farmers.results, plots: plots.results });
+});
+
+app.get('/v1/hq/feature-flags', async c => {
+  const user = await sessionUser(c);
+  if (!user || user.role !== 'hq') return c.json({ error: 'unauthorized' }, 401);
+  return c.json({ flags: await featureStates(c.env) });
+});
+
+app.get('/v1/hq/whatsapp-quarantine', async c => {
+  const user = await sessionUser(c);
+  if (!user || user.role !== 'hq') return c.json({ error: 'unauthorized' }, 401);
+  const rows = await c.env.DB.prepare(`SELECT m.id,m.wa_message_id,m.message_type,m.status,m.retry_count,m.error_code,m.received_at,m.agent_id,m.visit_id,m.package_id,a.name AS agent_name,a.unique_agent_id
+    FROM whatsapp_messages m LEFT JOIN agents a ON a.id=m.agent_id WHERE m.status IN ('quarantined','failed') ORDER BY m.received_at DESC LIMIT 200`).all<any>();
+  return c.json({ messages: rows.results });
+});
+
+app.post('/v1/hq/whatsapp-quarantine/:message_id/retry', async c => {
+  const user = await sessionUser(c);
+  if (!user || user.role !== 'hq') return c.json({ error: 'unauthorized' }, 401);
+  let body: any;
+  try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
+  const reason = typeof body?.reason === 'string' ? body.reason.trim().slice(0,300) : '';
+  if (reason.length < 10) return c.json({ error: 'retry_reason_required' }, 422);
+  const message = await c.env.DB.prepare("SELECT id,wa_message_id,status,error_code FROM whatsapp_messages WHERE id=? AND status IN ('quarantined','failed')").bind(c.req.param('message_id')).first<any>();
+  if (!message || message.error_code === 'discarded_by_hq') return c.json({ error: 'message_not_retryable' }, 404);
+  await c.env.DB.prepare("UPDATE whatsapp_messages SET status='received',retry_count=0,error_code=NULL,updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(message.id).run();
+  await c.env.WHATSAPP_QUEUE.send({ type: 'whatsapp_inbound', message_id: message.wa_message_id });
+  await writeAudit(c.env.DB,user,'whatsapp_message.retry_requested','whatsapp_message',message.id,{ reason });
+  return c.json({ message_id: message.id, status: 'received' }, 202);
+});
+
+app.post('/v1/hq/whatsapp-quarantine/:message_id/discard', async c => {
+  const user = await sessionUser(c);
+  if (!user || user.role !== 'hq') return c.json({ error: 'unauthorized' }, 401);
+  let body: any;
+  try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
+  const reason = typeof body?.reason === 'string' ? body.reason.trim().slice(0,300) : '';
+  if (reason.length < 10) return c.json({ error: 'discard_reason_required' }, 422);
+  const message = await c.env.DB.prepare("SELECT id FROM whatsapp_messages WHERE id=? AND status IN ('quarantined','failed')").bind(c.req.param('message_id')).first<any>();
+  if (!message) return c.json({ error: 'message_not_found' }, 404);
+  await c.env.DB.prepare("UPDATE whatsapp_messages SET status='quarantined',error_code='discarded_by_hq',updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(message.id).run();
+  await writeAudit(c.env.DB,user,'whatsapp_message.discarded','whatsapp_message',message.id,{ reason });
+  return c.json({ message_id: message.id, status: 'discarded' });
+});
+
+app.patch('/v1/hq/feature-flags/:name', async c => {
+  const user = await sessionUser(c);
+  if (!user || user.role !== 'hq') return c.json({ error: 'unauthorized' }, 401);
+  const name = c.req.param('name') as FeatureName;
+  if (!featureNames.includes(name)) return c.json({ error: 'feature_flag_unknown' }, 404);
+  let body: any;
+  try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
+  if (typeof body?.enabled !== 'boolean') return c.json({ error: 'feature_flag_value_invalid' }, 400);
+  try { await c.env.CONFIG.put(`feature:${name}`,body.enabled ? 'enabled' : 'disabled'); }
+  catch { return c.json({ error: 'feature_flag_store_unavailable' }, 503); }
+  await writeAudit(c.env.DB,user,'feature_flag.updated','feature_flag',name,{ enabled: body.enabled });
+  return c.json({ name, enabled: body.enabled });
+});
+
+app.post('/v1/hq/field-tasks', async c => {
+  const user = await sessionUser(c);
+  if (!user || user.role !== 'hq') return c.json({ error: 'unauthorized' }, 401);
+  let body: any;
+  try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
+  const agentId = String(body?.agent_id ?? ''), farmerId = String(body?.farmer_id ?? ''), plotId = String(body?.plot_id ?? ''), type = String(body?.task_type ?? ''), due = String(body?.due_date ?? '');
+  const types = new Set(['onboard_farmer','farm_walk','planting_check','growth_check','correction','harvest_readiness','payment_explanation','support_follow_up']);
+  if (!agentId || !farmerId || !plotId || !types.has(type) || !/^\d{4}-\d{2}-\d{2}$/.test(due) || !Number.isFinite(Date.parse(`${due}T00:00:00Z`))) return c.json({ error: 'field_task_invalid' }, 400);
+  const [agent,farmer,plot] = await Promise.all([
+    c.env.DB.prepare('SELECT a.id,a.name,a.unique_agent_id,a.community FROM agents a WHERE a.id=? AND EXISTS(SELECT 1 FROM agent_auth_users u WHERE u.agent_id=a.id AND u.active=1)').bind(agentId).first<any>(),
+    c.env.DB.prepare('SELECT id,agent_id,name,community FROM farmers WHERE id=?').bind(farmerId).first<any>(),
+    c.env.DB.prepare('SELECT id,farmer_id,agent_id,declared_crop,community FROM plots WHERE id=?').bind(plotId).first<any>()
+  ]);
+  if (!agent || !farmer || !plot || farmer.agent_id !== agent.id || plot.agent_id !== agent.id || plot.farmer_id !== farmer.id) return c.json({ error: 'field_task_scope_mismatch' }, 422);
+  const taskId = id(), titleMap: Record<string,string> = { onboard_farmer: 'Farmer onboarding', farm_walk: 'Farm walk', planting_check: 'Planting check', growth_check: 'Growth check', correction: 'Correction visit', harvest_readiness: 'Harvest readiness', payment_explanation: 'Payment explanation', support_follow_up: 'Support follow-up' };
+  const task = { title: titleMap[type], detail: typeof body.detail === 'string' ? body.detail.trim().slice(0,500) : '', due_date: due, time: due, taskType: type, farmerId, plotId, agentId: agent.unique_agent_id, agentName: agent.name, assignedAgent: agent.name, community: plot.community || farmer.community || agent.community || '', crop: plot.declared_crop, done: false, status: 'assigned' };
+  await c.env.DB.prepare("INSERT INTO app_records(collection,id,value_json,idempotency_key) VALUES('tasks',?,?,?)").bind(taskId,JSON.stringify(task),`hq-field-task-${taskId}`).run();
+  await writeAudit(c.env.DB,user,'field_task.assigned','task',taskId,{ agent_id: agent.id, farmer_id: farmer.id, plot_id: plot.id, task_type: type, due_date: due });
+  return c.json({ task_id: taskId, status: 'assigned', task }, 201);
+});
+
+app.get('/v1/hq/evidence-packages/:package_id/files/:file_id', async c => {
+  const user = await sessionUser(c);
+  if (!user || user.role !== 'hq') return c.json({ error: 'unauthorized' }, 401);
+  const file = await c.env.DB.prepare('SELECT storage_key,content_type FROM evidence_files WHERE id=? AND package_id=? AND status=\'stored\'').bind(c.req.param('file_id'),c.req.param('package_id')).first<any>();
+  if (!file) return c.json({ error: 'evidence_file_not_found' }, 404);
+  const object = await c.env.ASSETS.get(file.storage_key);
+  if (!object) return c.json({ error: 'evidence_object_unavailable' }, 404);
+  return new Response(object.body as unknown as BodyInit,{ headers: { 'content-type': file.content_type, 'cache-control': 'private, no-store', 'content-disposition': 'inline', 'x-content-type-options': 'nosniff' } });
+});
+
+app.post('/v1/hq/evidence-packages/:package_id/link-model-job', async c => {
+  const user = await sessionUser(c);
+  if (!user || user.role !== 'hq') return c.json({ error: 'unauthorized' }, 401);
+  let body: any;
+  try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
+  const jobId = typeof body?.job_id === 'string' ? body.job_id : '';
+  const [pkg,job] = await Promise.all([
+    c.env.DB.prepare("SELECT id,farmer_id,plot_id,version,boundary_track_json,status FROM evidence_packages WHERE id=? AND status IN ('submitted','in_review')").bind(c.req.param('package_id')).first<any>(),
+    c.env.DB.prepare("SELECT j.id,j.farmer_id,j.plot_id,j.status,j.request_json,e.analysed_area_ha,e.class_summary_json,e.artifacts_json FROM analysis_jobs j JOIN plot_evidence e ON e.job_id=j.id WHERE j.id=? AND j.status='completed'").bind(jobId).first<any>()
+  ]);
+  if (!pkg || !job) return c.json({ error: 'package_or_completed_model_job_not_found' }, 404);
+  if (pkg.plot_id !== job.plot_id || pkg.farmer_id !== job.farmer_id) return c.json({ error: 'model_job_farmer_plot_mismatch' }, 422);
+  if (!Number.isInteger(body?.package_version) || Number(body.package_version) !== Number(pkg.version)) return c.json({ error: 'package_version_mismatch', current_version: pkg.version }, 409);
+  const artifacts = JSON.parse(job.artifacts_json || '{}');
+  const polygonKey = artifacts.polygons_geojson;
+  if (typeof polygonKey !== 'string') return c.json({ error: 'model_polygon_unavailable' }, 409);
+  const polygonObject = await c.env.ASSETS.get(polygonKey);
+  if (!polygonObject || polygonObject.size > 24 * 1024 * 1024) return c.json({ error: 'model_polygon_unavailable' }, 409);
+  let polygon: any;
+  try { polygon = await polygonObject.json(); } catch { return c.json({ error: 'model_polygon_invalid' }, 409); }
+  let modelRequest: any;
+  try { modelRequest = JSON.parse(job.request_json || '{}'); } catch { return c.json({ error: 'model_polygon_invalid' }, 409); }
+  const geometryError = validatePolygonCollection(polygon,plotBounds(modelRequest.plot_geometry),Number(job.analysed_area_ha));
+  if (geometryError) return c.json({ error: 'model_polygon_invalid', reason: geometryError }, 409);
+  const classSummary = JSON.parse(job.class_summary_json || '{}');
+  const percentages = Object.fromEntries(Object.entries(classSummary).map(([name,value]: [string,any]) => [name,Number((Number(value.share) * 100).toFixed(2))]));
+  const combined = Boolean(pkg.boundary_track_json);
+  let overlapArea: number | null = null, overlapRatio: number | null = null, warning: string | null = null;
+  let agreement: ReturnType<typeof polygonAgreementMetricsM2> = null;
+  if (combined) {
+    const walked = walkedPolygon(pkg.boundary_track_json);
+    if (!walked) return c.json({ error: 'walked_boundary_invalid' }, 409);
+    agreement = polygonAgreementMetricsM2(polygon,walked.geojson);
+    if (!agreement) return c.json({ error: 'polygon_overlap_uncomputable' }, 409);
+    overlapArea = agreement.intersection_area_m2;
+    // Keep overlap_ratio's original meaning: intersection / smaller area.
+    // IoU has its own explicit agreement_metrics.intersection_over_union name.
+    const smallerArea = Math.min(agreement.model_area_m2,agreement.walked_boundary_area_m2);
+    overlapRatio = smallerArea > 0 ? Math.min(1,overlapArea/smallerArea) : 0;
+    const threshold = 0.5;
+    if (agreement.intersection_over_union < threshold || agreement.model_containment_ratio < threshold || agreement.walked_boundary_containment_ratio < threshold || agreement.area_ratio < threshold) warning = 'spatial_mismatch';
+  }
+  const status = combined && !warning ? polygonSource(true,true,false) : polygonSource(false,true,false);
+  await c.env.DB.batch([
+    c.env.DB.prepare("UPDATE evidence_packages SET model_job_id=?,polygon_status=?,polygon_geojson=?,area_estimate_ha=?,area_method=?,class_percentages_json=?,overlap_area_m2=?,overlap_ratio=?,spatial_warning=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND version=? AND status IN ('submitted','in_review')").bind(job.id,status,JSON.stringify(polygon),job.analysed_area_ha,warning?'greenscape_model_polygon_spatial_mismatch':combined?'greenscape_model_with_walked_boundary_context':'greenscape_model_polygon_reviewed',JSON.stringify(percentages),overlapArea,overlapRatio,warning,pkg.id,pkg.version),
+    c.env.DB.prepare("INSERT INTO evidence_package_events(id,package_id,actor_id,actor_role,action,details_json) VALUES(?,?,?,'hq','greenscape_result_linked',?)").bind(id(),pkg.id,user.id,JSON.stringify({ model_job_id: job.id, package_version: pkg.version, polygon_status: status, overlap_area_m2: overlapArea, overlap_ratio: overlapRatio, agreement_metrics: agreement, spatial_warning: warning }))
+  ]);
+  await writeAudit(c.env.DB,user,'evidence_package.model_result_linked','evidence_package',pkg.id,{ model_job_id: job.id, package_version: pkg.version, polygon_status: status, overlap_area_m2: overlapArea, overlap_ratio: overlapRatio, agreement_metrics: agreement, spatial_warning: warning });
+  return c.json({ package_id: pkg.id, package_version: pkg.version, model_job_id: job.id, polygon_status: status, area_estimate_ha: job.analysed_area_ha, class_percentages: percentages, overlap_area_m2: overlapArea, overlap_ratio: overlapRatio, agreement_metrics: agreement, spatial_warning: warning },warning?422:200);
+});
+
+app.post('/v1/hq/evidence-packages/:package_id/review', async c => {
+  const user = await sessionUser(c);
+  if (!user || user.role !== 'hq') return c.json({ error: 'unauthorized' }, 401);
+  let body: any;
+  try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
+  const decision = String(body?.decision ?? '');
+  const reason = typeof body?.reason === 'string' ? body.reason.trim().slice(0,500) : '';
+  const farmerSummary = typeof body?.farmer_summary === 'string' ? body.farmer_summary.trim().slice(0,500) : null;
+  const nextType = String(body?.next_task_type ?? '');
+  const due = typeof body?.next_task_due === 'string' ? body.next_task_due : '';
+  if (!['accept','send_back'].includes(decision)) return c.json({ error: 'invalid_decision' }, 400);
+  if (decision === 'send_back' && reason.length < 10) return c.json({ error: 'send_back_reason_required' }, 422);
+  if (decision === 'accept' && (!['planting_check','growth_check','harvest_readiness','support_follow_up'].includes(nextType) || !/^\d{4}-\d{2}-\d{2}$/.test(due) || !Number.isFinite(Date.parse(`${due}T00:00:00Z`)))) return c.json({ error: 'next_task_required', message: 'Choose the next task type and due date before accepting this visit.' }, 422);
+  const pkg = await c.env.DB.prepare("SELECT ep.*,a.name AS agent_name,a.unique_agent_id,p.declared_crop FROM evidence_packages ep JOIN agents a ON a.id=ep.agent_id JOIN plots p ON p.id=ep.plot_id WHERE ep.id=? AND ep.status IN ('submitted','in_review','accepted','sent_back')").bind(c.req.param('package_id')).first<any>();
+  if (!pkg) return c.json({ error: 'package_not_found' }, 404);
+  if (pkg.status === 'accepted' || pkg.status === 'sent_back') {
+    const prior = await c.env.DB.prepare("SELECT id,status,task_id,result_code FROM evidence_decision_outbox WHERE package_id=? AND decision=?").bind(pkg.id,pkg.status).first<any>();
+    const card = pkg.status === 'accepted' ? await c.env.DB.prepare('SELECT next_task_ref FROM farm_record_cards WHERE plot_id=? AND accepted_package_id=?').bind(pkg.plot_id,pkg.id).first<any>() : null;
+    return c.json({ package_id: pkg.id, status: pkg.status, farm_record_card_updated: Boolean(card), next_task_ref: card?.next_task_ref ?? prior?.task_id ?? null, notification: prior?.result_code ?? prior?.status ?? 'not_queued', idempotent_replay: true });
+  }
+  if (decision === 'send_back') {
+    const taskId = id();
+    const correction = { title: `Correction needed: ${pkg.declared_crop} farm visit`, detail: reason, time: 'Needs correction', done: false, status: 'sent_back', taskType: 'correction', farmerId: pkg.farmer_id, plotId: pkg.plot_id, packageId: pkg.id, agentId: pkg.unique_agent_id, agentName: pkg.agent_name, assignedAgent: pkg.agent_name };
+    await c.env.DB.batch([
+      c.env.DB.prepare("UPDATE evidence_packages SET status='sent_back',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('submitted','in_review')").bind(pkg.id),
+      c.env.DB.prepare("UPDATE field_visits SET state='sent_back',updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(pkg.visit_id),
+      c.env.DB.prepare('INSERT INTO app_records(collection,id,value_json,idempotency_key) VALUES(?,?,?,?) ON CONFLICT(idempotency_key) DO NOTHING').bind('tasks',taskId,JSON.stringify(correction),`evidence-correction-${pkg.id}-v${pkg.version}`),
+      c.env.DB.prepare("INSERT INTO evidence_package_events(id,package_id,actor_id,actor_role,action,details_json) VALUES(?,?,?,'hq','package_sent_back',?)").bind(id(),pkg.id,user.id,JSON.stringify({ reason, task_ref: taskId }))
+    ]);
+    await writeAudit(c.env.DB,user,'evidence_package.sent_back','evidence_package',pkg.id,{ reason, agent_id: pkg.agent_id, farmer_id: pkg.farmer_id });
+    const notification = await notifyAgentEvidenceDecision(c.env,pkg.agent_id,pkg.id,`Correction needed for your farm visit. Main Office reason: ${reason}. Send MENU and choose Continue correction.`);
+    return c.json({ package_id: pkg.id, status: 'sent_back', correction_task_ref: taskId, notification });
+  }
+  const titleByType: Record<string,string> = { planting_check: 'Planting check', growth_check: 'Growth check', harvest_readiness: 'Harvest readiness check', support_follow_up: 'Support follow-up' };
+  const taskKey = `evidence-accepted-${pkg.id}-next-task`;
+  const candidateTaskId = id();
+  const nextTask = { title: titleByType[nextType], detail: `Main Office accepted evidence package ${pkg.id}. Follow up on the assigned plot.`, time: due, due_date: due, taskType: nextType, farmerId: pkg.farmer_id, plotId: pkg.plot_id, agentId: pkg.unique_agent_id, agentName: pkg.agent_name, assignedAgent: pkg.agent_name, done: false, status: 'assigned' };
+  await c.env.DB.prepare('INSERT INTO app_records(collection,id,value_json,idempotency_key) VALUES(?,?,?,?) ON CONFLICT(idempotency_key) DO NOTHING').bind('tasks',candidateTaskId,JSON.stringify(nextTask),taskKey).run();
+  const actualTask = await c.env.DB.prepare('SELECT id,value_json FROM app_records WHERE idempotency_key=?').bind(taskKey).first<any>();
+  if (!actualTask) return c.json({ error: 'next_task_create_failed' }, 500);
+  const nextTaskId = actualTask.id;
+  const actualTaskValue = JSON.parse(actualTask.value_json);
+  const areaMethod = pkg.area_method || (pkg.polygon_status === 'not_measured' ? 'not_measured' : pkg.polygon_status);
+  const claimId = id();
+  const notificationText = `Evidence accepted. Next task: ${actualTaskValue.title} due ${actualTaskValue.due_date}.`;
+  const batchResult = await c.env.DB.batch([
+    c.env.DB.prepare("INSERT INTO evidence_decision_outbox(id,package_id,decision,task_id,agent_id,message_text,status) VALUES(?,?,'accepted',?,?,?,'pending') ON CONFLICT(package_id,decision) DO NOTHING RETURNING id").bind(claimId,pkg.id,nextTaskId,pkg.agent_id,notificationText),
+    c.env.DB.prepare("UPDATE evidence_packages SET status='accepted',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status IN ('submitted','in_review') AND EXISTS(SELECT 1 FROM evidence_decision_outbox WHERE id=? AND package_id=?)").bind(pkg.id,claimId,pkg.id),
+    c.env.DB.prepare("UPDATE field_visits SET state='accepted',updated_at=CURRENT_TIMESTAMP WHERE id=? AND EXISTS(SELECT 1 FROM evidence_decision_outbox WHERE id=? AND package_id=?)").bind(pkg.visit_id,claimId,pkg.id),
+    c.env.DB.prepare(`INSERT INTO farm_record_cards(plot_id,farmer_id,accepted_package_id,reviewed_area_ha_estimate,area_method,polygon_status,polygon_geojson,boundary_track_json,walked_area_ha,class_percentages_json,accepted_version,reviewed_by,reviewed_at,next_task_ref,overlap_area_m2,overlap_ratio,spatial_warning,updated_at)
+      SELECT ?,?,?,?,?,?,?,?,?,?,?,?,CURRENT_TIMESTAMP,?,?,?,?,CURRENT_TIMESTAMP WHERE EXISTS(SELECT 1 FROM evidence_decision_outbox WHERE id=? AND package_id=?) ON CONFLICT(plot_id) DO UPDATE SET farmer_id=excluded.farmer_id,accepted_package_id=excluded.accepted_package_id,reviewed_area_ha_estimate=excluded.reviewed_area_ha_estimate,area_method=excluded.area_method,polygon_status=excluded.polygon_status,polygon_geojson=excluded.polygon_geojson,boundary_track_json=excluded.boundary_track_json,walked_area_ha=excluded.walked_area_ha,class_percentages_json=excluded.class_percentages_json,accepted_version=excluded.accepted_version,reviewed_by=excluded.reviewed_by,reviewed_at=CURRENT_TIMESTAMP,next_task_ref=excluded.next_task_ref,overlap_area_m2=excluded.overlap_area_m2,overlap_ratio=excluded.overlap_ratio,spatial_warning=excluded.spatial_warning,updated_at=CURRENT_TIMESTAMP`)
+      .bind(pkg.plot_id,pkg.farmer_id,pkg.id,pkg.area_estimate_ha,areaMethod,pkg.polygon_status,pkg.polygon_geojson,pkg.boundary_track_json,pkg.walked_area_ha,pkg.class_percentages_json,pkg.version,user.id,nextTaskId,pkg.overlap_area_m2,pkg.overlap_ratio,pkg.spatial_warning,claimId,pkg.id),
+    c.env.DB.prepare("INSERT INTO evidence_package_events(id,package_id,actor_id,actor_role,action,details_json) SELECT ?,?,?,'hq','package_accepted',? WHERE EXISTS(SELECT 1 FROM evidence_decision_outbox WHERE id=? AND package_id=?)").bind(id(),pkg.id,user.id,JSON.stringify({ next_task_ref: nextTaskId, next_task_type: actualTaskValue.taskType, next_task_due: actualTaskValue.due_date, farmer_summary_present: Boolean(farmerSummary) }),claimId,pkg.id)
+  ]);
+  const claimResult: any = batchResult[0];
+  const claimed = Boolean(claimResult?.results?.length || Number(claimResult?.meta?.changes ?? 0) > 0);
+  if (!claimed) {
+    const card = await c.env.DB.prepare('SELECT next_task_ref FROM farm_record_cards WHERE plot_id=? AND accepted_package_id=?').bind(pkg.plot_id,pkg.id).first<any>();
+    let prior: any = null;
+    for (let attempt=0;attempt<12;attempt++) {
+      prior = await c.env.DB.prepare("SELECT status,result_code FROM evidence_decision_outbox WHERE package_id=? AND decision='accepted'").bind(pkg.id).first<any>();
+      if (prior?.status !== 'pending' || prior?.result_code) break;
+      await new Promise(resolve=>setTimeout(resolve,25));
+    }
+    return c.json({ package_id: pkg.id, status: 'accepted', farm_record_card_updated: Boolean(card), next_task_ref: card?.next_task_ref ?? nextTaskId, notification: prior?.result_code ?? prior?.status ?? 'pending', idempotent_replay: true });
+  }
+  await writeAudit(c.env.DB,user,'evidence_package.accepted','evidence_package',pkg.id,{ next_task_type: nextType, next_task_due: due, farmer_summary_present: Boolean(farmerSummary) });
+  let notification = 'queued';
+  try {
+    await c.env.WHATSAPP_QUEUE.send({ type: 'evidence_decision', outbox_id: claimId });
+    await c.env.DB.prepare("UPDATE evidence_decision_outbox SET status='queued',result_code='queued',updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(claimId).run();
+  } catch {
+    notification = 'failed';
+    await c.env.DB.prepare("UPDATE evidence_decision_outbox SET status='failed',result_code='failed',updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(claimId).run();
+    await writeSync(c.env,'whatsapp','evidence_package',pkg.id,'failed','Review notification queue enqueue failed');
+  }
+  return c.json({ package_id: pkg.id, status: 'accepted', farm_record_card_updated: true, next_task_ref: nextTaskId, farmer_summary: farmerSummary, notification });
 });
 
 app.post('/v1/farmer-applications', async c => {
+  const caller = await sessionUser(c);
+  if (caller?.role !== 'agent' && !(await featureEnabled(c.env,'PUBLIC_FARMER_APPLICATIONS_ENABLED'))) return c.json({ error: 'farmer_applications_paused', message: 'Farmer applications are temporarily paused. Please check back with FAaaS Main Office.' }, 503);
   let body: any;
   try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
   const raw = body?.profile ?? {};
@@ -221,13 +843,14 @@ app.post('/v1/farmer-applications', async c => {
   const profile = {
     name: clean(raw.name,120), phone: clean(raw.phone,32), state: clean(raw.state,80), lga: clean(raw.lga,100),
     ward: clean(raw.ward,120), clan: clean(raw.clan,120), autonomousCommunity: clean(raw.autonomousCommunity,120), village: clean(raw.village,120),
-    crop: clean(raw.crop,80), otherCrop: clean(raw.otherCrop,80), claimedAreaHa: Number(raw.claimedAreaHa), landAccess: clean(raw.landAccess,80),
+    crop: clean(raw.crop,80), otherCrop: clean(raw.otherCrop,80), claimedAreaHa: Number(raw.claimedAreaHa),
+    adds: clean(raw.adds,80), agreementLanguage: clean(raw.agreementLanguage,40), agreementMethod: clean(raw.agreementMethod,40),
     languages: Array.isArray(raw.languages) ? [...new Set(raw.languages.filter((value:unknown)=>['English','Hausa','Igbo','Yoruba','Nigerian Pidgin','Fulfulde','Kanuri','Tiv','Ijaw','Ibibio','Other'].includes(String(value))))].slice(0,11) : [], consent: raw.consent === true
   };
   const agentCode = clean(body?.agent_code,40).toUpperCase();
   const postcode = clean(body?.postcode,32).replace(/\s+/g,' ').toUpperCase();
   const postcodeResult = body?.postcode_result && typeof body.postcode_result === 'object' ? JSON.stringify(body.postcode_result).slice(0,12000) : null;
-  if (!profile.name || !/^\+?[0-9 ()-]{7,24}$/.test(profile.phone) || !profile.state || profile.state.length>80 || !profile.lga || !profile.village || !['Rice','Cassava','Other'].includes(profile.crop) || (profile.crop === 'Other' && !profile.otherCrop) || !Number.isFinite(profile.claimedAreaHa) || profile.claimedAreaHa <= 0 || profile.claimedAreaHa > 10000 || !profile.landAccess || !profile.languages.length || !profile.consent) return c.json({ error: 'invalid_farmer_application' },400);
+  if (!profile.name || !/^\+?[0-9 ()-]{7,24}$/.test(profile.phone) || !profile.state || profile.state.length>80 || !profile.lga || !profile.village || !['Rice','Cassava','Rice and Cassava','Other'].includes(profile.crop) || (profile.crop === 'Other' && !profile.otherCrop) || !Number.isFinite(profile.claimedAreaHa) || profile.claimedAreaHa <= 0 || profile.claimedAreaHa > 10000 || !['Igbo','English','Nigerian Pidgin','Hausa','Yoruba','Other'].includes(profile.agreementLanguage) || !['read','agent_read','heard'].includes(profile.agreementMethod) || !profile.consent) return c.json({ error: 'invalid_farmer_application' },400);
   const agent = agentCode ? await c.env.DB.prepare('SELECT id FROM agents WHERE upper(unique_agent_id)=?').bind(agentCode).first<any>() : null;
   if (agentCode && !agent) return c.json({ error: 'agent_not_found', message: 'That Agent ID was not found. Check it with your agent or leave it blank for HQ assignment.' },422);
   const ip = c.req.header('cf-connecting-ip') ?? 'unknown';
@@ -301,6 +924,7 @@ app.get('/v1/postcodes/lookup', async c => {
 });
 
 app.post('/v1/waitlist', async c => {
+  if (!(await featureEnabled(c.env,'WAITLIST_ENABLED'))) return c.json({ error: 'waitlist_paused', message: 'The waitlist is temporarily paused. Please check back with FAaaS Main Office.' }, 503);
   let body: any;
   try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
   const clean = (value: unknown, max = 120) => typeof value === 'string' ? value.trim().slice(0, max) : '';
@@ -322,6 +946,7 @@ app.post('/v1/waitlist', async c => {
 });
 
 app.post('/v1/agent-applications', async c => {
+  if (!(await featureEnabled(c.env,'PUBLIC_AGENT_APPLICATIONS_ENABLED'))) return c.json({ error: 'agent_applications_paused', message: 'Agent applications are temporarily paused. Please check back with FAaaS Main Office.' }, 503);
   let body: any;
   try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
   const input = body?.profile ?? {}, pin = typeof body?.pin === 'string' ? body.pin : '';
@@ -638,6 +1263,7 @@ app.post('/v1/plot-analyses', async c => {
   const token = c.req.header('authorization');
   const user = await sessionUser(c);
   if ((!c.env.API_SERVICE_TOKEN || token !== `Bearer ${c.env.API_SERVICE_TOKEN}`) && (!user || (user.role !== 'hq' && user.role !== 'agent'))) return c.json({ error: 'unauthorized' }, 401);
+  if (!(await featureEnabled(c.env,'GREENSCAPE_JOBS_ENABLED'))) return c.json({ error: 'greenscape_jobs_paused', message: 'Farm evidence can still be submitted for manual Main Office review while GreenScape jobs are paused.' }, 503);
   let body: any;
   try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
   const input = body ?? {};
@@ -932,8 +1558,31 @@ app.post('/webhooks/whatsapp', async c => {
   if (signatureDiff !== 0) return c.json({ error: 'invalid_signature' }, 401);
   const payload = (() => { try { return JSON.parse(raw); } catch { return null; } })();
   if (!payload) return c.json({ error: 'invalid_json' }, 400);
-  const ext = payload.entry?.[0]?.id ? `${payload.entry[0].id}:${payload.entry[0].changes?.[0]?.value?.messages?.[0]?.id ?? id()}` : id();
-  await c.env.DB.prepare('INSERT OR IGNORE INTO webhook_events(id,source,external_id,payload_json) VALUES(?,?,?,?)').bind(id(), 'whatsapp', ext, JSON.stringify(payload)).run();
+  const entries = Array.isArray(payload.entry) ? payload.entry : [];
+  for (const entry of entries) for (const change of (Array.isArray(entry.changes) ? entry.changes : [])) {
+    const value = change?.value ?? {};
+    const messages = Array.isArray(value.messages) ? value.messages : [];
+    const statuses = Array.isArray(value.statuses) ? value.statuses : [];
+    const eventIds = [...messages.map((item: any) => item.id).filter(Boolean),...statuses.map((item: any) => item.id).filter(Boolean)];
+    const eventRef = `${String(entry.id ?? 'meta')}:${eventIds.join(',') || id()}`;
+    await c.env.DB.prepare('INSERT OR IGNORE INTO webhook_events(id,source,external_id,payload_json) VALUES(?,?,?,?)').bind(id(),'whatsapp',eventRef,JSON.stringify({ business_account: entry.id ?? null, message_ids: messages.map((item: any) => item.id), status_ids: statuses.map((item: any) => item.id) })).run();
+    for (const status of statuses) {
+      if (typeof status.id !== 'string' || !['sent','delivered','read','failed'].includes(String(status.status))) continue;
+      await c.env.DB.prepare('UPDATE whatsapp_outbound_messages SET status=?,error_code=?,updated_at=CURRENT_TIMESTAMP WHERE provider_message_id=?')
+        .bind(status.status,status.errors?.[0]?.code ? String(status.errors[0].code) : null,status.id).run();
+    }
+    for (const item of messages) {
+      if (typeof item.id !== 'string' || !item.id) continue;
+      const phone = canonicalPhone(String(item.from ?? '')) || null;
+      const inserted = await c.env.DB.prepare("INSERT OR IGNORE INTO whatsapp_messages(id,wa_message_id,phone_e164,message_type,payload_json,received_at) VALUES(?,?,?,?,?,?)")
+        .bind(id(),item.id,phone,String(item.type ?? 'unknown'),JSON.stringify(item),item.timestamp ? new Date(Number(item.timestamp) * 1000).toISOString() : new Date().toISOString()).run();
+      if (Number(inserted.meta?.changes ?? 0) > 0) await c.env.WHATSAPP_QUEUE.send({ type: 'whatsapp_inbound', message_id: item.id });
+      else {
+        const stored = await c.env.DB.prepare('SELECT status FROM whatsapp_messages WHERE wa_message_id=?').bind(item.id).first<any>();
+        if (stored && ['received','failed'].includes(stored.status)) await c.env.WHATSAPP_QUEUE.send({ type: 'whatsapp_inbound', message_id: item.id });
+      }
+    }
+  }
   return c.text('ok', 200);
 });
 
@@ -949,6 +1598,10 @@ async function consumeAnalysis(message: any, env: Env['Bindings']) {
   const jobId = message.body.job_id;
   const job = await env.DB.prepare('SELECT * FROM analysis_jobs WHERE id=?').bind(jobId).first<any>();
   if (!job || ['completed','quarantined'].includes(job.status)) return;
+  if (!(await featureEnabled(env,'GREENSCAPE_JOBS_ENABLED'))) {
+    await env.DB.prepare("UPDATE analysis_jobs SET status='quarantined',quarantine_reason='greenscape_paused_by_main_office',updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(jobId).run();
+    return;
+  }
   await env.DB.prepare("UPDATE analysis_jobs SET status='running',updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(jobId).run();
   try {
     if (!env.GREENSCAPE_API_KEY || !env.GREENSCAPE_API_URL || env.GREENSCAPE_API_URL.includes('REQUIRES_') || env.MODEL_VERSION !== GREENSCAPE.modelVersion || env.GREENSCAPE_CHECKPOINT_SHA256 !== GREENSCAPE.checkpointSha256 || !env.GREENSCAPE_PREPROCESSING_VERSION) throw new Error('GreenScape staging inference configuration is incomplete');
@@ -1010,9 +1663,9 @@ async function consumeAnalysis(message: any, env: Env['Bindings']) {
     if (Array.isArray(ev.flags) && ev.flags.length) await writeSync(env, 'review', 'plot_evidence', jobId, 'pending', 'Evidence flags require agent or HQ review');
     const farmer = await env.DB.prepare('SELECT a.phone FROM farmers f LEFT JOIN agents a ON a.id=f.agent_id WHERE f.id=?').bind(job.farmer_id).first<any>();
     try {
-      if (farmer?.phone && env.WHATSAPP_TOKEN && env.WHATSAPP_PHONE_NUMBER_ID && env.WHATSAPP_TEMPLATE_NAME) await env.WHATSAPP_QUEUE.send({ job_id: jobId, phone: farmer.phone });
-      else if (farmer?.phone) await writeSync(env, 'whatsapp', 'analysis_job', jobId, 'disabled', 'WhatsApp token, phone number ID, or approved template is not configured');
-      if (env.ZOHO_CLIENT_ID && env.ZOHO_CLIENT_SECRET && env.ZOHO_REFRESH_TOKEN && env.ZOHO_BIGIN_MODULE && env.ZOHO_FIELD_MAP_JSON !== '{}') await env.ZOHO_QUEUE.send({ job_id: jobId });
+      if (farmer?.phone && (env.WHATSAPP_ACCESS_TOKEN || env.WHATSAPP_TOKEN) && env.WHATSAPP_PHONE_NUMBER_ID && env.WHATSAPP_TEMPLATE_NAME && await featureEnabled(env,'NOTIFICATIONS_ENABLED')) await env.WHATSAPP_QUEUE.send({ job_id: jobId, phone: farmer.phone });
+      else if (farmer?.phone) await writeSync(env, 'whatsapp', 'analysis_job', jobId, 'disabled', 'WhatsApp credentials, approved template, or notification flag is not enabled');
+      if (env.ZOHO_CLIENT_ID && env.ZOHO_CLIENT_SECRET && env.ZOHO_REFRESH_TOKEN && env.ZOHO_BIGIN_MODULE && env.ZOHO_FIELD_MAP_JSON !== '{}' && await featureEnabled(env,'ZOHO_SYNC_ENABLED')) await env.ZOHO_QUEUE.send({ job_id: jobId });
       else await writeSync(env, 'zoho_bigin', 'analysis_job', jobId, 'disabled', 'Zoho credentials, module, or field mapping is not configured');
     } catch {
       // A delivery/configuration problem must not turn successful model evidence into a failed analysis.
@@ -1029,10 +1682,339 @@ async function writeSync(env: Env['Bindings'], target: string, entityType: strin
   await env.DB.prepare('INSERT INTO sync_events(id,target,entity_type,entity_id,status,payload_json,error) VALUES(?,?,?,?,?,?,?)').bind(id(), target, entityType, entityId, status, '{}', error).run();
 }
 
+export async function consumeInboundWhatsApp(messageId: string, env: Env['Bindings']) {
+  const claimed = await env.DB.prepare("UPDATE whatsapp_messages SET status='processing',updated_at=CURRENT_TIMESTAMP WHERE wa_message_id=? AND status IN ('received','failed') RETURNING id").bind(messageId).first<any>();
+  if (!claimed) return;
+  const row = await env.DB.prepare('SELECT * FROM whatsapp_messages WHERE wa_message_id=?').bind(messageId).first<any>();
+  if (!row) return;
+  const payload = JSON.parse(row.payload_json || '{}');
+  const phone = String(row.phone_e164 ?? '');
+  const rawText = whatsappMessageText(payload);
+  const normalizedText = rawText.trim().toUpperCase();
+  const pauseMessage = 'FAaaS evidence intake is paused for maintenance. Your already saved photos are safe. Main Office will tell you when to continue.';
+
+  if (/^LINK\s+AGENT\s+[A-F0-9]{18}$/i.test(rawText)) {
+    const code = rawText.trim().split(/\s+/).at(-1)!.toUpperCase();
+    const challenge = await env.DB.prepare("SELECT c.id,c.agent_id,c.expires_at,c.consumed_at,a.phone,a.name,a.unique_agent_id,a.profile_json FROM whatsapp_link_challenges c JOIN agents a ON a.id=c.agent_id WHERE c.code_hash=?").bind(await sha256(code)).first<any>();
+    if (!challenge || challenge.consumed_at || Date.parse(challenge.expires_at) <= Date.now() || canonicalPhone(String(challenge.phone ?? '')) !== phone || !(await featureEnabled(env,'AGENT_WHATSAPP_INTAKE_ENABLED'))) {
+      await sendWhatsAppText(env,phone,'This link code is invalid or expired. Sign in to the FAaaS agent dashboard to create a new code.');
+      await env.DB.prepare("UPDATE whatsapp_messages SET status='processed',processed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE wa_message_id=?").bind(messageId).run();
+      return;
+    }
+    const active = await env.DB.prepare('SELECT active FROM agent_auth_users WHERE agent_id=? ORDER BY created_at DESC LIMIT 1').bind(challenge.agent_id).first<any>();
+    if (!active || Number(active.active) !== 1) {
+      await sendWhatsAppText(env,phone,'Agent access is not active. Contact FAaaS Main Office.');
+      await env.DB.prepare("UPDATE whatsapp_messages SET status='processed',processed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE wa_message_id=?").bind(messageId).run();
+      return;
+    }
+    const existing = await env.DB.prepare('SELECT id,agent_id,phone_e164,status FROM whatsapp_identities WHERE phone_e164=? OR agent_id=?').bind(phone,challenge.agent_id).all<any>();
+    if ((existing.results ?? []).some((item: any) => item.phone_e164 !== phone || item.agent_id !== challenge.agent_id)) {
+      await sendWhatsAppText(env,phone,'This WhatsApp number is already linked or this agent has another linked number. Contact Main Office to change a link.');
+      await env.DB.prepare("UPDATE whatsapp_messages SET status='processed',processed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE wa_message_id=?").bind(messageId).run();
+      return;
+    }
+    const identityId = existing.results?.[0]?.id ?? id();
+    await env.DB.batch([
+      env.DB.prepare("INSERT INTO whatsapp_identities(id,agent_id,phone_e164,status) VALUES(?,?,?,'linked') ON CONFLICT(agent_id) DO UPDATE SET phone_e164=excluded.phone_e164,status='linked',linked_at=CURRENT_TIMESTAMP,unlinked_at=NULL,updated_at=CURRENT_TIMESTAMP").bind(identityId,challenge.agent_id,phone),
+      env.DB.prepare('UPDATE whatsapp_link_challenges SET consumed_at=CURRENT_TIMESTAMP WHERE id=? AND consumed_at IS NULL').bind(challenge.id),
+      env.DB.prepare("INSERT INTO whatsapp_sessions(id,agent_id,identity_id,state,expires_at) VALUES(?,?,?,'idle',datetime('now','+6 hours')) ON CONFLICT(identity_id) DO UPDATE SET state='idle',task_ref=NULL,farmer_id=NULL,plot_id=NULL,visit_id=NULL,package_id=NULL,context_json='{}',expires_at=datetime('now','+6 hours'),updated_at=CURRENT_TIMESTAMP").bind(id(),challenge.agent_id,identityId)
+    ]);
+    await sendWhatsAppText(env,phone,'WhatsApp linked. Send MENU to see your assigned tasks.');
+    await env.DB.prepare("UPDATE whatsapp_messages SET agent_id=?,status='processed',processed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE wa_message_id=?").bind(challenge.agent_id,messageId).run();
+    return;
+  }
+
+  const identity = await env.DB.prepare("SELECT w.id,w.agent_id,w.status,a.name,a.unique_agent_id,a.profile_json,u.active FROM whatsapp_identities w JOIN agents a ON a.id=w.agent_id LEFT JOIN agent_auth_users u ON u.agent_id=w.agent_id WHERE w.phone_e164=? ORDER BY u.created_at DESC LIMIT 1").bind(phone).first<any>();
+  if (!identity || identity.status !== 'linked' || Number(identity.active) !== 1) {
+    await sendWhatsAppText(env,phone,'This number is not linked to an active FAaaS agent. Sign in to the agent dashboard and choose Link WhatsApp.');
+    await env.DB.prepare("UPDATE whatsapp_messages SET status='processed',processed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE wa_message_id=?").bind(messageId).run();
+    return;
+  }
+  await env.DB.prepare("UPDATE whatsapp_messages SET agent_id=?,status='processing',updated_at=CURRENT_TIMESTAMP WHERE wa_message_id=?").bind(identity.agent_id,messageId).run();
+  if (!(await featureEnabled(env,'AGENT_WHATSAPP_INTAKE_ENABLED')) || !(await featureEnabled(env,'EVIDENCE_SUBMISSION_ENABLED'))) {
+    await sendWhatsAppText(env,phone,pauseMessage);
+    await env.DB.prepare("UPDATE whatsapp_messages SET status='processed',processed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE wa_message_id=?").bind(messageId).run();
+    return;
+  }
+  const session = await env.DB.prepare('SELECT * FROM whatsapp_sessions WHERE identity_id=?').bind(identity.id).first<any>();
+  if (!session || Date.parse(session.expires_at) <= Date.now()) {
+    if (session) await env.DB.prepare("UPDATE whatsapp_sessions SET state='idle',task_ref=NULL,farmer_id=NULL,plot_id=NULL,visit_id=NULL,package_id=NULL,context_json='{}',expires_at=datetime('now','+6 hours'),updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(session.id).run();
+  }
+  const activeSession = session && Date.parse(session.expires_at) > Date.now() ? session : session ? { ...session, state: 'idle', context_json: '{}' } : null;
+  if (activeSession?.visit_id) await env.DB.prepare('UPDATE whatsapp_messages SET visit_id=?,package_id=?,agent_id=? WHERE wa_message_id=?').bind(activeSession.visit_id,activeSession.package_id,identity.agent_id,messageId).run();
+  const updateSession = async (values: Record<string, unknown>) => {
+    if (!activeSession) return;
+    const state = String(values.state ?? activeSession.state);
+    const taskRef = values.task_ref === undefined ? activeSession.task_ref : values.task_ref;
+    const farmerId = values.farmer_id === undefined ? activeSession.farmer_id : values.farmer_id;
+    const plotId = values.plot_id === undefined ? activeSession.plot_id : values.plot_id;
+    const visitId = values.visit_id === undefined ? activeSession.visit_id : values.visit_id;
+    const packageId = values.package_id === undefined ? activeSession.package_id : values.package_id;
+    const context = values.context_json === undefined ? JSON.parse(activeSession.context_json || '{}') : values.context_json;
+    await env.DB.prepare('UPDATE whatsapp_sessions SET state=?,task_ref=?,farmer_id=?,plot_id=?,visit_id=?,package_id=?,context_json=?,expires_at=datetime(\'now\',\'+6 hours\'),updated_at=CURRENT_TIMESTAMP WHERE id=?')
+      .bind(state,taskRef,farmerId,plotId,visitId,packageId,JSON.stringify(context),activeSession.id).run();
+    Object.assign(activeSession,{ state,task_ref:taskRef,farmer_id:farmerId,plot_id:plotId,visit_id:visitId,package_id:packageId,context_json:JSON.stringify(context) });
+  };
+
+  // One-shot location labels are cleared by every non-location message unless
+  // that message is the immediate numeric post-pin quick-label.
+  if (activeSession?.visit_id && activeSession?.package_id && payload.type !== 'location') {
+    const context = JSON.parse(activeSession.context_json || '{}');
+    let changed = false;
+    if (context.pending_location_label) { delete context.pending_location_label; changed = true; }
+    const quickPinId = context.post_pin_label_pin_id;
+    if (quickPinId) {
+      delete context.post_pin_label_pin_id;
+      changed = true;
+      if (payload.type === 'text' && /^[123]$/.test(normalizedText)) {
+        const label = ({ '1': 'centre', '2': 'boundary', '3': 'issue' } as Record<string,string>)[normalizedText];
+        const pin = await env.DB.prepare("SELECT id FROM visit_location_pins WHERE id=? AND package_id=? AND agent_id=? AND EXISTS (SELECT 1 FROM evidence_packages WHERE id=? AND status='draft')")
+          .bind(quickPinId,activeSession.package_id,identity.agent_id,activeSession.package_id).first<any>();
+        if (pin) {
+          await env.DB.prepare("UPDATE visit_location_pins SET label=?,label_source='agent',label_updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND package_id=?")
+            .bind(label,identity.agent_id,pin.id,activeSession.package_id).run();
+          await env.DB.prepare("INSERT INTO evidence_package_events(id,package_id,actor_id,actor_role,action,details_json) VALUES(?,?,?,'agent','location_label_updated',?)")
+            .bind(id(),activeSession.package_id,identity.agent_id,JSON.stringify({ label, quick_label: true })).run();
+          await sendWhatsAppText(env,phone,`Location label updated to ${label.toUpperCase()}.`);
+        }
+        await updateSession({ context_json: context });
+        await env.DB.prepare("UPDATE whatsapp_messages SET status='processed',processed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE wa_message_id=?").bind(messageId).run();
+        return;
+      }
+    }
+    if (changed) await updateSession({ context_json: context });
+  }
+
+  if (payload.type === 'location' && activeSession?.visit_id && activeSession.package_id) {
+    const longitude = Number(payload.location?.longitude), latitude = Number(payload.location?.latitude);
+    if (Number.isFinite(longitude) && longitude >= -180 && longitude <= 180 && Number.isFinite(latitude) && latitude >= -90 && latitude <= 90) {
+      const count = await env.DB.prepare('SELECT COUNT(*) AS count FROM visit_location_pins WHERE visit_id=?').bind(activeSession.visit_id).first<any>();
+      const context = JSON.parse(activeSession.context_json || '{}');
+      const label = context.pending_location_label ?? defaultLocationLabel(Number(count?.count ?? 0));
+      const pinId = id();
+      await env.DB.prepare('INSERT INTO visit_location_pins(id,visit_id,package_id,agent_id,farmer_id,plot_id,longitude,latitude,label,label_source,captured_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)')
+        .bind(pinId,activeSession.visit_id,activeSession.package_id,identity.agent_id,activeSession.farmer_id,activeSession.plot_id,longitude,latitude,label,context.pending_location_label ? 'agent' : 'default',payload.timestamp ? new Date(Number(payload.timestamp) * 1000).toISOString() : new Date().toISOString()).run();
+      context.pending_location_label = null;
+      context.post_pin_label_pin_id = pinId;
+      await updateSession({ context_json: context, state: 'collecting_photos' });
+      await sendWhatsAppText(env,phone,`Location saved immediately. Current label: ${String(label).toUpperCase()}. Reply 1 for CENTRE, 2 for BOUNDARY, or 3 for ISSUE now. You can also continue with a photo, note, or DONE; those will be processed normally.`);
+    } else await sendWhatsAppText(env,phone,'That location could not be read. Please share the WhatsApp location pin again.');
+    await env.DB.prepare("UPDATE whatsapp_messages SET status='processed',processed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE wa_message_id=?").bind(messageId).run();
+    return;
+  }
+
+  const labelMatch = rawText.match(/^LABEL\s+(LAST|\d+)\s+(CENTRE|BOUNDARY|ISSUE)$/i);
+  if (labelMatch && activeSession?.visit_id) {
+    const pins = await env.DB.prepare('SELECT id FROM visit_location_pins WHERE package_id=? ORDER BY created_at DESC').bind(activeSession.package_id).all<any>();
+    const index = labelMatch[1].toUpperCase() === 'LAST' ? 0 : Number(labelMatch[1]) - 1;
+    const pin = pins.results?.[index];
+    if (pin) {
+      const label = labelMatch[2].toLowerCase();
+      await env.DB.prepare("UPDATE visit_location_pins SET label=?,label_source='agent',label_updated_by=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND package_id=? AND EXISTS (SELECT 1 FROM evidence_packages WHERE id=? AND status='draft')").bind(label,identity.agent_id,pin.id,activeSession.package_id,activeSession.package_id).run();
+      await sendWhatsAppText(env,phone,`Location label updated to ${label.toUpperCase()}.`);
+    } else await sendWhatsAppText(env,phone,'I could not find that location pin. Send LABEL LAST CENTRE, BOUNDARY, or ISSUE.');
+    await env.DB.prepare("UPDATE whatsapp_messages SET status='processed',processed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE wa_message_id=?").bind(messageId).run();
+    return;
+  }
+
+  if (/^(CENTRE|CENTER|BOUNDARY|ISSUE)$/.test(normalizedText) && activeSession?.visit_id) {
+    const context = JSON.parse(activeSession.context_json || '{}');
+    context.pending_location_label = normalizedText === 'CENTER' ? 'centre' : normalizedText.toLowerCase();
+    await updateSession({ context_json: context, state: 'collecting_location' });
+    await sendWhatsAppText(env,phone,`Next location label set to ${normalizedText}. Share the location pin now.`);
+  } else if (activeSession?.visit_id && ['MENU','HI','START','HELP','1','2','3','4','5','6'].includes(normalizedText)) {
+    await sendWhatsAppText(env,phone,'You have an open farm visit. Your saved photos and pins are safe. Continue with a location, photo, or note; send DONE to review this visit, then SEND.');
+  } else if (['MENU','HI','START','HELP','6'].includes(normalizedText)) {
+    await updateSession({ state: 'idle', task_ref: null, farmer_id: null, plot_id: null, visit_id: null, package_id: null, context_json: {} });
+    await sendWhatsAppText(env,phone,'FAaaS Agent Menu\n1. My tasks today\n2. My farmers\n3. Start farm visit\n4. Continue correction\n5. Upload photo proof\n6. Help');
+  } else if (normalizedText === '1' || normalizedText === '3') {
+    const tasks = await loadWhatsAppTasks(env.DB,identity);
+    const visitTasks = tasks.filter((task: any) => (task.farmer_id || task.farmerId) && (task.plot_id || task.plotId));
+    if (!visitTasks.length) await sendWhatsAppText(env,phone,'No assigned task is linked to a farmer and plot yet. Main Office must assign the field task before evidence can be collected.');
+    else {
+      const context = { task_refs: visitTasks.map((task: any) => task.id) };
+      await updateSession({ state: 'choosing_task', context_json: context });
+      const lines = await Promise.all(visitTasks.map(async (task: any, index: number) => {
+        const farmerId = task.farmer_id || task.farmerId, plotId = task.plot_id || task.plotId;
+        const farmer = await env.DB.prepare('SELECT name,community,profile_json FROM farmers WHERE id=? AND agent_id=?').bind(farmerId,identity.agent_id).first<any>();
+        const plot = await env.DB.prepare('SELECT declared_crop,community FROM plots WHERE id=? AND farmer_id=? AND agent_id=?').bind(plotId,farmerId,identity.agent_id).first<any>();
+        if (!farmer || !plot) return `${index + 1}. Assigned task · farmer/plot unavailable`;
+        let profile: any = {}; try { profile = JSON.parse(farmer.profile_json || '{}'); } catch {}
+        return `${index + 1}. ${profile.farmer_code || profile.farmerId || 'Assigned farmer'}, ${plot.community || farmer.community || 'Community not recorded'}, ${plot.declared_crop}, ${task.title || task.type || 'Field visit'}, ${task.time || 'Due date not set'}`;
+      }));
+      await sendWhatsAppText(env,phone,`Your assigned tasks (up to 10):\n${lines.join('\n')}\n\nReply with a task number.`);
+    }
+  } else if (normalizedText === '2') {
+    const rows = await env.DB.prepare('SELECT id,name,community,profile_json FROM farmers WHERE agent_id=? ORDER BY name LIMIT 10').bind(identity.agent_id).all<any>();
+    const lines = (rows.results ?? []).map((farmer: any, index: number) => { let profile: any = {}; try { profile = JSON.parse(farmer.profile_json || '{}'); } catch {} return `${index + 1}. ${profile.farmer_code || profile.farmerId || farmer.name}, ${farmer.community || 'Community not recorded'}`; });
+    await sendWhatsAppText(env,phone,lines.length ? `My farmers:\n${lines.join('\n')}` : 'No farmers are assigned to your account yet.');
+  } else if (normalizedText === '4') {
+    const rows = await env.DB.prepare("SELECT id,farmer_id,plot_id,task_ref,version,submission_exception FROM evidence_packages WHERE agent_id=? AND status='sent_back' ORDER BY updated_at DESC LIMIT 10").bind(identity.agent_id).all<any>();
+    const context = { correction_package_ids: (rows.results ?? []).map((item: any) => item.id) };
+    await updateSession({ state: 'choosing_task', context_json: context });
+    if (!rows.results?.length) await sendWhatsAppText(env,phone,'There are no correction packages waiting. Send MENU to view your tasks.');
+    else {
+      const lines = await Promise.all(rows.results.map(async (item: any,index: number) => {
+        const [farmer,plot] = await Promise.all([env.DB.prepare('SELECT name,community,profile_json FROM farmers WHERE id=? AND agent_id=?').bind(item.farmer_id,identity.agent_id).first<any>(),env.DB.prepare('SELECT declared_crop,community FROM plots WHERE id=? AND farmer_id=? AND agent_id=?').bind(item.plot_id,item.farmer_id,identity.agent_id).first<any>()]);
+        let profile: any = {}; try { profile = JSON.parse(farmer?.profile_json || '{}'); } catch {}
+        return `${index + 1}. ${profile.farmer_code || profile.farmerId || 'Assigned farmer'}, ${plot?.community || farmer?.community || 'Community not recorded'}, ${plot?.declared_crop || 'Crop not recorded'} — correction needed`;
+      }));
+      await sendWhatsAppText(env,phone,`Corrections to continue:\n${lines.join('\n')}\n\nReply with a number.`);
+    }
+  } else if (activeSession?.state === 'choosing_task' && /^\d+$/.test(normalizedText)) {
+    const context = JSON.parse(activeSession.context_json || '{}');
+    if (Array.isArray(context.correction_package_ids)) {
+      const originalId = context.correction_package_ids[Number(normalizedText) - 1];
+      const original = originalId ? await env.DB.prepare("SELECT * FROM evidence_packages WHERE id=? AND agent_id=? AND status='sent_back'").bind(originalId,identity.agent_id).first<any>() : null;
+      if (!original) await sendWhatsAppText(env,phone,'That correction number is not available. Send MENU and choose Continue correction again.');
+      else {
+        const version = Number(original.version) + 1, packageId = id();
+        const [pins,files] = await Promise.all([env.DB.prepare('SELECT * FROM visit_location_pins WHERE package_id=? ORDER BY created_at').bind(original.id).all<any>(),env.DB.prepare("SELECT * FROM evidence_files WHERE package_id=? AND status='stored' ORDER BY created_at").bind(original.id).all<any>()]);
+        const statements: D1PreparedStatement[] = [
+          env.DB.prepare(`INSERT INTO evidence_packages(id,visit_id,agent_id,farmer_id,plot_id,task_ref,version,supersedes_package_id,status,note,note_skipped,location_exception_reason,boundary_track_json,walked_area_ha,polygon_status,polygon_geojson,area_estimate_ha,area_method,class_percentages_json,model_job_id)
+            VALUES(?,?,?,?,?,?,?,?,'draft',?,?,?,?,?,?,?,?,?,?,?)`).bind(packageId,original.visit_id,original.agent_id,original.farmer_id,original.plot_id,original.task_ref,version,original.id,original.note,original.note_skipped,original.location_exception_reason,original.boundary_track_json,original.walked_area_ha,original.polygon_status,original.polygon_geojson,original.area_estimate_ha,original.area_method,original.class_percentages_json,original.model_job_id),
+          env.DB.prepare("UPDATE field_visits SET state='in_progress',updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(original.visit_id),
+          env.DB.prepare("INSERT INTO evidence_package_events(id,package_id,actor_id,actor_role,action,details_json) VALUES(?,?,?,'agent','correction_version_started_whatsapp',?)").bind(id(),packageId,identity.agent_id,JSON.stringify({ supersedes_package_id: original.id, version }))
+        ];
+        for (const pin of pins.results ?? []) statements.push(env.DB.prepare('INSERT INTO visit_location_pins(id,visit_id,package_id,agent_id,farmer_id,plot_id,longitude,latitude,label,label_source,captured_at,label_updated_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').bind(id(),pin.visit_id,packageId,pin.agent_id,pin.farmer_id,pin.plot_id,pin.longitude,pin.latitude,pin.label,pin.label_source,pin.captured_at,pin.label_updated_by));
+        for (const file of files.results ?? []) statements.push(env.DB.prepare('INSERT INTO evidence_files(id,package_id,visit_id,agent_id,farmer_id,plot_id,category,storage_key,sha256,byte_size,content_type,source,wa_media_id,captured_at,status) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(id(),packageId,file.visit_id,file.agent_id,file.farmer_id,file.plot_id,file.category,file.storage_key,file.sha256,file.byte_size,file.content_type,file.source,null,file.captured_at,file.status));
+        statements.push(env.DB.prepare("UPDATE whatsapp_sessions SET package_id=?,state='correction_collecting_photos',expires_at=datetime('now','+6 hours'),updated_at=CURRENT_TIMESTAMP WHERE agent_id=? AND visit_id=?").bind(packageId,identity.agent_id,original.visit_id));
+        await env.DB.batch(statements);
+        await updateSession({ state: 'correction_collecting_photos', visit_id: original.visit_id, package_id: packageId, farmer_id: original.farmer_id, plot_id: original.plot_id, task_ref: original.task_ref, context_json: { correction_of: original.id, farmer_code: 'Assigned farmer' } });
+        await sendWhatsAppText(env,phone,`Correction started for package ${original.id.slice(0,12)}. Existing photos and location pins were carried forward. Add the requested correction, then send DONE and SEND.`);
+      }
+    } else {
+    const taskRef = context.task_refs?.[Number(normalizedText) - 1];
+    const taskRow = taskRef ? await env.DB.prepare("SELECT value_json FROM app_records WHERE collection='tasks' AND id=?").bind(taskRef).first<any>() : null;
+    if (!taskRow) await sendWhatsAppText(env,phone,'That task number is not available. Send MENU and choose again.');
+    else {
+      const task = JSON.parse(taskRow.value_json), farmerId = task.farmer_id || task.farmerId, plotId = task.plot_id || task.plotId;
+      const [farmer,plot] = await Promise.all([env.DB.prepare('SELECT id,name,community,profile_json FROM farmers WHERE id=? AND agent_id=?').bind(farmerId,identity.agent_id).first<any>(),env.DB.prepare('SELECT id,declared_crop,community FROM plots WHERE id=? AND farmer_id=? AND agent_id=?').bind(plotId,farmerId,identity.agent_id).first<any>()]);
+      if (!farmer || !plot) await sendWhatsAppText(env,phone,'That task no longer has an active farmer and plot assignment. Contact Main Office.');
+      else {
+        let profile: any = {}; try { profile = JSON.parse(farmer.profile_json || '{}'); } catch {}
+        const farmerCode = profile.farmer_code || profile.farmerId || 'Assigned farmer';
+        await updateSession({ state: 'confirming_farmer_plot', task_ref: taskRef, farmer_id: farmer.id, plot_id: plot.id, context_json: { ...context, farmer_code: farmerCode, task_title: task.title || task.type || 'Farm visit' } });
+        await sendWhatsAppText(env,phone,`You selected:\nFarmer: ${farmerCode}\nCommunity: ${plot.community || farmer.community || 'Community not recorded'}\nCrop: ${plot.declared_crop}\nTask: ${task.title || task.type || 'Farm visit'}\n\nReply YES to start or NO to choose another task.`);
+      }
+    }
+    }
+  } else if (activeSession?.state === 'confirming_farmer_plot' && normalizedText === 'YES') {
+    const visitId = id(), packageId = id();
+    await env.DB.batch([
+      env.DB.prepare('INSERT INTO field_visits(id,agent_id,farmer_id,plot_id,task_ref) VALUES(?,?,?,?,?)').bind(visitId,identity.agent_id,activeSession.farmer_id,activeSession.plot_id,activeSession.task_ref),
+      env.DB.prepare('INSERT INTO evidence_packages(id,visit_id,agent_id,farmer_id,plot_id,task_ref) VALUES(?,?,?,?,?,?)').bind(packageId,visitId,identity.agent_id,activeSession.farmer_id,activeSession.plot_id,activeSession.task_ref),
+      env.DB.prepare("INSERT INTO evidence_package_events(id,package_id,actor_id,actor_role,action,details_json) VALUES(?,?,?,'agent','visit_started_whatsapp','{}')").bind(id(),packageId,identity.agent_id)
+    ]);
+    await updateSession({ state: 'collecting_location', visit_id: visitId, package_id: packageId, context_json: {} });
+    await sendWhatsAppText(env,phone,`Farm walk started for ${JSON.parse(activeSession.context_json || '{}').farmer_code}.\n\n1. Walk the farm edge with the farmer where safe.\n2. Share a location pin. First pin defaults to CENTRE; later pins default to BOUNDARY. You can send CENTRE, BOUNDARY, or ISSUE immediately before a pin.\n3. Send WIDE, CROP, and BOUNDARY photos. Send WATER or ISSUE if relevant.\n4. Add a short note.\n5. Send DONE to review, then SEND.`);
+  } else if (activeSession?.state === 'confirming_farmer_plot' && normalizedText === 'NO') {
+    await updateSession({ state: 'choosing_task', farmer_id: null, plot_id: null, task_ref: null });
+    await sendWhatsAppText(env,phone,'No problem. Reply with another task number.');
+  } else if (activeSession?.visit_id && normalizedText === 'DONE') {
+    const pkg = await env.DB.prepare('SELECT id,note,note_skipped,polygon_status FROM evidence_packages WHERE id=?').bind(activeSession.package_id).first<any>();
+    const pins = await env.DB.prepare('SELECT COUNT(*) AS count FROM visit_location_pins WHERE package_id=?').bind(activeSession.package_id).first<any>();
+    const rows = await env.DB.prepare("SELECT category,COUNT(*) AS count FROM evidence_files WHERE package_id=? AND status='stored' GROUP BY category").bind(activeSession.package_id).all<any>();
+    const counts = Object.fromEntries((rows.results ?? []).map((item: any) => [item.category,Number(item.count)]));
+    await updateSession({ state: 'reviewing_submission' });
+    await sendWhatsAppText(env,phone,`Check before sending:\nLocation: ${Number(pins?.count ?? 0) ? 'received' : 'missing'}\nWIDE: ${counts.wide ?? 0}\nCROP: ${counts.crop ?? 0}\nBOUNDARY: ${counts.boundary ?? 0}\nNote: ${pkg?.note?.trim() || pkg?.note_skipped ? 'received/skipped' : 'missing'}\nPolygon: ${pkg?.polygon_status || 'not_measured'}\n\nReply SEND to submit, ADD to continue, or REQUEST REVIEW followed by a reason.`);
+  } else if (activeSession?.visit_id && normalizedText === 'ADD') {
+    await updateSession({ state: 'collecting_location' });
+    await sendWhatsAppText(env,phone,'Continue sending location pins, categorized photos, or a short field note. Send DONE when ready to review.');
+  } else if (activeSession?.visit_id && normalizedText.startsWith('REQUEST REVIEW ')) {
+    const reason = rawText.slice('REQUEST REVIEW '.length).trim().slice(0,500);
+    if (reason.length < 10) await sendWhatsAppText(env,phone,'Please add a short reason after REQUEST REVIEW.');
+    else {
+      await env.DB.prepare('UPDATE evidence_packages SET submission_exception=? WHERE id=?').bind(reason,activeSession.package_id).run();
+      await sendWhatsAppText(env,phone,'Your reason is saved. Send DONE to review the package, then SEND.');
+    }
+  } else if (activeSession?.visit_id && normalizedText === 'SEND' && activeSession.state === 'reviewing_submission') {
+    const pkg = await env.DB.prepare('SELECT * FROM evidence_packages WHERE id=?').bind(activeSession.package_id).first<any>();
+    const [pins,files] = await Promise.all([env.DB.prepare('SELECT COUNT(*) AS count FROM visit_location_pins WHERE package_id=?').bind(pkg.id).first<any>(),env.DB.prepare("SELECT category,COUNT(*) AS count FROM evidence_files WHERE package_id=? AND status='stored' GROUP BY category").bind(pkg.id).all<any>()]);
+    const counts = Object.fromEntries((files.results ?? []).map((item: any) => [item.category,Number(item.count)]));
+    const missing = [!Number(pins?.count ?? 0) && String(pkg.location_exception_reason ?? '').length < 10 ? 'location_or_exception' : '',!counts.wide ? 'wide_photo' : '',!counts.crop ? 'crop_photo' : '',!counts.boundary ? 'boundary_photo' : '',!String(pkg.note ?? '').trim() && !pkg.note_skipped ? 'note_or_skip' : ''].filter(Boolean);
+    if (missing.length && String(pkg.submission_exception ?? '').length < 10) await sendWhatsAppText(env,phone,`I cannot submit yet. Missing: ${missing.join(', ')}. Add the item or send REQUEST REVIEW followed by a reason, then DONE and SEND.`);
+    else {
+      const poly = polygonSource(Boolean(pkg.boundary_track_json),false,false);
+      await env.DB.batch([
+        env.DB.prepare("UPDATE evidence_packages SET status='submitted',polygon_status=CASE WHEN polygon_status='not_measured' THEN ? ELSE polygon_status END,submitted_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='draft'").bind(poly,pkg.id),
+        env.DB.prepare("UPDATE field_visits SET state='submitted',submitted_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=? AND state='in_progress'").bind(activeSession.visit_id),
+        env.DB.prepare("INSERT INTO evidence_package_events(id,package_id,actor_id,actor_role,action,details_json) VALUES(?,?,?,'agent','package_submitted_whatsapp',?)").bind(id(),pkg.id,identity.agent_id,JSON.stringify({ missing,request_review:Boolean(missing.length),polygon_status:poly }))
+      ]);
+      await updateSession({ state: 'submitted', task_ref: null, farmer_id: null, plot_id: null, visit_id: null, package_id: null, context_json: {} });
+      await sendWhatsAppText(env,phone,`Evidence submitted for ${JSON.parse(activeSession.context_json || '{}').farmer_code || 'your selected farmer'}. Reference: ${pkg.id.slice(0,12)}. Main Office will review it and message you if a correction is needed.`);
+    }
+  } else if (payload.type === 'image' && activeSession?.visit_id && activeSession.package_id) {
+    const mediaId = String(payload.image?.id ?? ''), token = env.WHATSAPP_ACCESS_TOKEN || env.WHATSAPP_TOKEN;
+    if (!mediaId || !token) throw new Error('whatsapp_media_unconfigured');
+    const metadataResponse = await fetch(`https://graph.facebook.com/${env.WHATSAPP_API_VERSION}/${mediaId}`,{ headers: { authorization: `Bearer ${token}` } });
+    const metadata: any = await metadataResponse.json().catch(() => ({}));
+    if (!metadataResponse.ok || typeof metadata.url !== 'string') throw new Error('whatsapp_media_metadata_failed');
+    const mime = String(metadata.mime_type ?? '').toLowerCase();
+    if (!['image/jpeg','image/png','image/webp'].includes(mime) || Number(metadata.file_size) > 15 * 1024 * 1024) {
+      await env.DB.prepare("UPDATE whatsapp_messages SET status='quarantined',error_code='image_type_or_size_invalid',processed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE wa_message_id=?").bind(messageId).run();
+      await sendWhatsAppText(env,phone,'This image type or size cannot be saved. Send a JPEG, PNG, or WebP image under 15 MB.');
+      return;
+    }
+    const mediaResponse = await fetch(metadata.url,{ headers: { authorization: `Bearer ${token}` } });
+    if (!mediaResponse.ok) throw new Error('whatsapp_media_download_failed');
+    const bytes = new Uint8Array(await mediaResponse.arrayBuffer());
+    if (!bytes.length || bytes.length > 15 * 1024 * 1024) throw new Error('whatsapp_media_size_invalid');
+    const actualType = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff ? 'image/jpeg' : bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 ? 'image/png' : bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 && String.fromCharCode(...bytes.slice(8,12)) === 'WEBP' ? 'image/webp' : '';
+    if (!actualType || actualType !== mime) throw new Error('whatsapp_media_content_type_mismatch');
+    const digest = await digestBytes(bytes);
+    const duplicate = await env.DB.prepare('SELECT id FROM evidence_files WHERE package_id=? AND sha256=?').bind(activeSession.package_id,digest).first<any>();
+    if (duplicate) await sendWhatsAppText(env,phone,'This photo is already saved in the current evidence package.');
+    else {
+      const caption = String(payload.image?.caption ?? '').trim().toLowerCase().split('=')[0].trim();
+      const category = ['wide','crop','boundary','water','issue','harvest','agreement'].find(item => caption === item || caption.startsWith(`${item} `)) || 'uncategorized';
+      const ext = actualType === 'image/jpeg' ? 'jpg' : actualType === 'image/png' ? 'png' : 'webp';
+      const fileId = id(), storageKey = `evidence/${new Date().getUTCFullYear()}/${activeSession.farmer_id}/${activeSession.plot_id}/${activeSession.package_id}/${fileId}.${ext}`;
+      await env.ASSETS.put(storageKey,Uint8Array.from(bytes),{ httpMetadata: { contentType: actualType } });
+      try {
+        await env.DB.prepare('INSERT INTO evidence_files(id,package_id,visit_id,agent_id,farmer_id,plot_id,category,storage_key,sha256,byte_size,content_type,source,wa_media_id,wa_message_id,captured_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)')
+          .bind(fileId,activeSession.package_id,activeSession.visit_id,identity.agent_id,activeSession.farmer_id,activeSession.plot_id,category,storageKey,digest,bytes.length,actualType,'whatsapp',mediaId,messageId,payload.timestamp ? new Date(Number(payload.timestamp) * 1000).toISOString() : null).run();
+      } catch (error) { await env.ASSETS.delete(storageKey).catch(() => {}); throw error; }
+      await sendWhatsAppText(env,phone,`Photo saved for ${JSON.parse(activeSession.context_json || '{}').farmer_code || 'the selected farmer'}. Category: ${category.toUpperCase()}. Send more photos or DONE.`);
+    }
+  } else if ((payload.type === 'image' || payload.type === 'location') && (!activeSession?.visit_id || !activeSession?.package_id)) {
+    await sendWhatsAppText(env,phone,'Choose and confirm an assigned farmer, plot, and task before sending a location or photo. Send MENU, choose My tasks today, then select a task.');
+  } else if (activeSession?.visit_id && rawText && !['DONE','SEND','ADD'].includes(normalizedText) && !/^(CENTRE|CENTER|BOUNDARY|ISSUE)$/.test(normalizedText)) {
+    const context = JSON.parse(activeSession.context_json || '{}');
+    if (normalizedText === 'SKIP') await env.DB.prepare('UPDATE evidence_packages SET note_skipped=1,updated_at=CURRENT_TIMESTAMP WHERE id=?').bind(activeSession.package_id).run();
+    else await env.DB.prepare("UPDATE evidence_packages SET note=CASE WHEN note='' THEN ? ELSE note || char(10) || ? END,note_skipped=0,updated_at=CURRENT_TIMESTAMP WHERE id=?").bind(rawText.slice(0,1000),rawText.slice(0,1000),activeSession.package_id).run();
+    await updateSession({ state: 'collecting_notes', context_json: context });
+    await sendWhatsAppText(env,phone,'Field note saved. Send more details, DONE to review, or SKIP if no note is available.');
+  } else {
+    await sendWhatsAppText(env,phone,'I did not recognise that step. Send MENU for your options, or HELP for instructions.');
+  }
+  await env.DB.prepare("UPDATE whatsapp_messages SET status='processed',processed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE wa_message_id=?").bind(messageId).run();
+}
+
 async function consumeWhatsApp(message: any, env: Env['Bindings']) {
+  if (message.body?.type !== 'whatsapp_inbound' && !(await featureEnabled(env,'NOTIFICATIONS_ENABLED'))) {
+    const jobId = typeof message.body?.job_id === 'string' ? message.body.job_id : null;
+    if (jobId) await writeSync(env,'whatsapp','analysis_job',jobId,'disabled','Notifications are paused by Main Office');
+    if (message.body?.type === 'evidence_decision' && typeof message.body?.outbox_id === 'string') {
+      await env.DB.prepare("UPDATE evidence_decision_outbox SET status='disabled',result_code='disabled',updated_at=CURRENT_TIMESTAMP WHERE id=? AND status='queued'").bind(message.body.outbox_id).run();
+    }
+    return;
+  }
+  if (message.body?.type === 'whatsapp_inbound') {
+    await consumeInboundWhatsApp(String(message.body.message_id),env);
+    return;
+  }
+  if (message.body?.type === 'evidence_decision' && typeof message.body?.outbox_id === 'string') {
+    const row = await env.DB.prepare("SELECT id,package_id,agent_id,message_text FROM evidence_decision_outbox WHERE id=? AND status='queued'").bind(message.body.outbox_id).first<any>();
+    if (!row) return;
+    const outcome = await notifyAgentEvidenceDecision(env,row.agent_id,row.package_id,row.message_text);
+    await env.DB.prepare('UPDATE evidence_decision_outbox SET status=?,result_code=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND status=\'queued\'')
+      .bind(outcome === 'sent' ? 'sent' : outcome === 'disabled' ? 'disabled' : outcome === 'template_required' ? 'pending' : 'failed',outcome,row.id).run();
+    return;
+  }
   const { job_id: jobId, phone } = message.body;
   const endpoint = `https://graph.facebook.com/${env.WHATSAPP_API_VERSION}/${env.WHATSAPP_PHONE_NUMBER_ID}/messages`;
-  const res = await fetch(endpoint, { method: 'POST', headers: { authorization: `Bearer ${env.WHATSAPP_TOKEN}`, 'content-type': 'application/json' }, body: JSON.stringify({ messaging_product: 'whatsapp', recipient_type: 'individual', to: phone, type: 'template', template: { name: env.WHATSAPP_TEMPLATE_NAME, language: { code: 'en_US' } } }) });
+  const res = await fetch(endpoint, { method: 'POST', headers: { authorization: `Bearer ${env.WHATSAPP_ACCESS_TOKEN || env.WHATSAPP_TOKEN}`, 'content-type': 'application/json' }, body: JSON.stringify({ messaging_product: 'whatsapp', recipient_type: 'individual', to: phone, type: 'template', template: { name: env.WHATSAPP_TEMPLATE_NAME, language: { code: 'en_US' } } }) });
   if (!res.ok) throw new Error(`WhatsApp Cloud API returned HTTP ${res.status}`);
   await writeSync(env, 'whatsapp', 'analysis_job', jobId, 'completed', null);
 }
@@ -1058,4 +2040,4 @@ async function consumeZoho(message: any, env: Env['Bindings']) {
 
 app.get('/', c => c.text('FAaaS API'));
 export { app };
-export default { fetch: app.fetch, async queue(batch: MessageBatch<any>, env: Env['Bindings']) { for (const msg of batch.messages) { try { if (batch.queue === 'greenscape-analysis') await consumeAnalysis(msg, env); else if (batch.queue === 'faaas-whatsapp-outbound') await consumeWhatsApp(msg, env); else if (batch.queue === 'faaas-zoho-sync') await consumeZoho(msg, env); msg.ack(); } catch { msg.retry(); } } } };
+export default { fetch: app.fetch, async queue(batch: MessageBatch<any>, env: Env['Bindings']) { for (const msg of batch.messages) { try { if (batch.queue === 'greenscape-analysis') await consumeAnalysis(msg, env); else if (batch.queue === 'faaas-whatsapp-outbound') await consumeWhatsApp(msg, env); else if (batch.queue === 'faaas-zoho-sync') await consumeZoho(msg, env); msg.ack(); } catch { if (batch.queue === 'faaas-whatsapp-outbound' && msg.body?.type === 'whatsapp_inbound') { const terminal = msg.attempts >= 3; await env.DB.prepare("UPDATE whatsapp_messages SET status=?,retry_count=retry_count+1,error_code='processing_failed',updated_at=CURRENT_TIMESTAMP WHERE wa_message_id=? AND status='processing'").bind(terminal ? 'quarantined' : 'failed',msg.body.message_id).run().catch(() => {}); if (terminal) msg.ack(); else msg.retry(); } else msg.retry(); } } } };

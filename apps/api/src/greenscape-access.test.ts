@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { app } from './index.ts';
 
-function envFor(options: { role?: 'agent' | 'aggregator'; agentId?: string; jobStatus?: string } = {}) {
+function envFor(options: { role?: 'agent' | 'aggregator'; agentId?: string; agentActive?: boolean; aggregatorId?: string; jobStatus?: string } = {}) {
   const db = {
     prepare(sql: string) {
       let params: unknown[] = [];
@@ -10,9 +10,9 @@ function envFor(options: { role?: 'agent' | 'aggregator'; agentId?: string; jobS
         sql,
         bind(...values: unknown[]) { params = values; return this; },
         async first() {
-          if (sql.includes('FROM agent_sessions')) return options.role === 'agent' ? { id: 'agent-user', email: 'agent@example.invalid', role: 'agent', agent_id: options.agentId ?? 'agent-a' } : null;
-          if (sql.includes('FROM aggregator_sessions')) return options.role === 'aggregator' ? { id: 'agg-user', email: 'agg@example.invalid', role: 'aggregator', aggregator_id: 'agg-a' } : null;
-          if (sql.includes("FROM app_records WHERE collection='aggregators'")) return { id: 'agg-a', value_json: '{}' };
+          if (sql.includes('FROM agent_sessions')) return options.role === 'agent' && options.agentActive !== false ? { id: 'agent-user', email: 'agent@example.invalid', role: 'agent', agent_id: options.agentId ?? 'agent-a' } : null;
+          if (sql.includes('FROM aggregator_sessions')) return options.role === 'aggregator' ? { id: 'agg-user', email: 'agg@example.invalid', role: 'aggregator', aggregator_id: options.aggregatorId ?? 'agg-a' } : null;
+          if (sql.includes("FROM app_records WHERE collection='aggregators'")) return params[0] === 'agg-a' ? { id: 'agg-a', value_json: JSON.stringify({ name: 'Buyer A', state: 'Abia', lga: 'Ikwuano', phone: '+15550000001', farmer_name: 'Private Farmer Name', internal_note: 'private' }) } : null;
           if (sql.includes('SELECT id,plot_id,model_version,status FROM analysis_jobs')) return { id: params[0], plot_id: 'plot-a', model_version: 'model-a', status: options.jobStatus ?? 'running' };
           if (sql.includes('FROM analysis_jobs j JOIN farmers')) return { id: params[0], plot_id: 'plot-a', farmer_id: 'farmer-a', agent_id: 'agent-b' };
           if (sql.includes('FROM analysis_jobs WHERE id=?')) return { id: params[0], plot_id: 'plot-a', agent_id: 'agent-b', status: 'completed' };
@@ -20,13 +20,13 @@ function envFor(options: { role?: 'agent' | 'aggregator'; agentId?: string; jobS
         },
         async run() { return { success: true }; },
         async all() {
-          if (sql.includes("collection='deliveries'")) return { results: [{ id: 'delivery-a', value_json: JSON.stringify({ farmer_phone: '+15550000001', internal_note: 'private', farmer_summary: 'private', evidence: { polygons: [], confidence: 0.9 }, pins: [{ note: 'private' }], status: 'Received' }) }] };
+          if (sql.includes("collection='deliveries'")) return { results: [{ id: 'delivery-a', value_json: JSON.stringify({ farmer_name: 'Private Farmer Name', farmer_phone: '+15550000001', farmer_mobile: '+15550000002', internal_note: 'private', correction_note: 'secret correction', farmer_summary: 'unreleased summary', evidence_url: 'https://private.invalid/evidence', r2_key: 'private/object/key', boundary_track_json: 'private track', exact_polygon: { coordinates: [[7,5],[8,5],[8,6]] }, evidence: { polygons: [], confidence: 0.9 }, pins: [{ lat: 5.4, lng: 7.4, latitude: 5.4, longitude: 7.4, note: 'private' }], status: 'Received' }) }] };
           return { results: [] };
         }
       };
     }
   } as any;
-  return { DB: db, GREENSCAPE_API_KEY: 'test-key' } as any;
+  return { DB: db, GREENSCAPE_API_KEY: 'test-key', GREENSCAPE_JOBS_ENABLED: 'true', BUYER_BATCH_RELEASE_ENABLED: 'true', CONFIG: { async get() { return null; } } } as any;
 }
 
 function submissionEnv() {
@@ -56,7 +56,7 @@ function submissionEnv() {
       ANALYSIS_QUEUE: { async send() { queueCalls += 1; } },
       API_SERVICE_TOKEN: 'unused', MODEL_VERSION: 'greenscape-champion-epoch6-tta-bias-v1',
       GREENSCAPE_CHECKPOINT_SHA256: '0d6c2c150179289cc8fe545ea51a21c7f2901d8d76afeda61ddb4da60d438413',
-      GREENSCAPE_PREPROCESSING_VERSION: 'greenscape-rgb-clip-v1', GREENSCAPE_API_URL: 'https://greenscape-staging.example.invalid'
+      GREENSCAPE_PREPROCESSING_VERSION: 'greenscape-rgb-clip-v1', GREENSCAPE_API_URL: 'https://greenscape-staging.example.invalid', GREENSCAPE_JOBS_ENABLED: 'true', CONFIG: { async get() { return null; } }
     } as any,
     queueCalls: () => queueCalls
   };
@@ -106,7 +106,7 @@ test('removed public job ID route returns 404 and cannot fetch evidence', async 
 test('duplicate image with a fresh idempotency key returns the existing job without enqueueing a second inference', async () => {
   const fixture = submissionEnv();
   const response = await app.request('/v1/plot-analyses', { method: 'POST', headers: { authorization: 'Bearer token', 'content-type': 'application/json', 'idempotency-key': 'fresh-key-2' }, body: JSON.stringify({ farmer_id: 'farmer-a', plot_id: 'plot-a', agent_id: 'agent-a', declared_crop: 'maize', imagery: { tile_id: 'tile-a', r2_key: 'uploads/farmers/farmer-a/image.tif', source_type: 'drone_geotiff', capture_date: '2026-12-22', crs: 'EPSG:4326', gsd_m: 1, band_order: [1,2,3] } }) }, fixture.env);
-  assert.equal(response.status, 202);
+  assert.equal(response.status, 202, await response.clone().text());
   assert.equal((await response.json()).job_id, 'existing-job');
   assert.equal(fixture.queueCalls(), 0);
 });
@@ -125,7 +125,24 @@ test('aggregator dashboard strips farmer phone, raw evidence, pins, and internal
   const response = await app.request('/aggregator/dashboard', { headers: { authorization: 'Bearer token' } }, envFor({ role: 'aggregator' }));
   assert.equal(response.status, 200);
   const text = await response.text();
-  for (const forbidden of ['+15550000001', 'private', 'polygons', 'confidence', 'pins', 'farmer_summary', 'internal_note']) assert.equal(text.includes(forbidden), false, forbidden);
+  const payload = JSON.parse(text);
+  assert.equal(payload.supply_access, 'foundation_only');
+  assert.equal('deliveries' in payload, false);
+  for (const forbidden of ['+15550000001', '+15550000002', 'Private Farmer Name', 'private', 'polygons', 'confidence', 'pins', 'latitude', 'longitude', 'farmer_summary', 'internal_note', 'correction_note', 'evidence_url', 'r2_key', 'boundary_track_json', 'unreleased summary']) assert.equal(text.toLowerCase().includes(forbidden.toLowerCase()), false, forbidden);
+});
+
+test('aggregator delivery pathway write is not part of the Gate 1B foundation', async () => {
+  const response = await app.request('/aggregator/deliveries/delivery-a/decision', { method: 'POST', headers: { authorization: 'Bearer token', 'content-type': 'application/json' }, body: JSON.stringify({ status: 'Confirmed' }) }, envFor({ role: 'aggregator' }));
+  assert.equal(response.status, 404);
+});
+
+test('unauthenticated, wrong aggregator, and suspended agent cannot access private workflow payloads', async () => {
+  const unauthenticated = await app.request('/aggregator/dashboard', {}, envFor());
+  assert.equal(unauthenticated.status, 401);
+  const wrongAggregator = await app.request('/aggregator/dashboard', { headers: { authorization: 'Bearer token' } }, envFor({ role: 'aggregator', aggregatorId: 'agg-b' }));
+  assert.equal(wrongAggregator.status, 404);
+  const suspendedAgent = await app.request('/v1/plot-analyses/job-a', { headers: { authorization: 'Bearer token' } }, envFor({ role: 'agent', agentActive: false }));
+  assert.equal(suspendedAgent.status, 401);
 });
 
 test('wrong agent cannot open another agent job detail', async () => {
