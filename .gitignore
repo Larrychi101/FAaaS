@@ -10,3 +10,4 @@ __pycache__/
 .env.*.local
 .dev.vars
 **/.cache/
+artifacts/

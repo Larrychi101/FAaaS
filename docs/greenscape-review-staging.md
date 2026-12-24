@@ -35,7 +35,7 @@ npm.cmd run build
 npm.cmd run test:sr9 --workspace faaas-api
 ```
 
-The SR-9 script runs from `apps/api`, uses `wrangler.dev.jsonc`, and applies only `migrations/phase0`. It creates temporary local persistence under the OS temp directory and does not contact a remote D1 database. For the GreenScape schema, from `apps/api`, the command used was:
+The SR-9 script runs from `apps/api`, uses `wrangler.phase0.dev.jsonc`, and applies only `migrations/phase0`. It creates temporary local persistence under the OS temp directory and does not contact a remote D1 database. For the GreenScape schema, from `apps/api`, the command used was:
 
 The user reports that `npm.cmd run test:sr9 --workspace faaas-api` passed locally with 7 Phase 0 API checks. Record this as a **local Phase 0 SR-9 pass only**. It does not verify staging, GreenScape routes, or the review migration.
 

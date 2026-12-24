@@ -1,10 +1,10 @@
-# FAaaS
+﻿# FAaaS
 
 FAaaS is a field assurance and traceability platform being prepared for the Ikwuano Rice and Roots pilot. The supplied architecture and requirements are the source of product/security decisions; the current prototype code is not production proof.
 
 ## Phase 0 foundations
 
-Phase 0 is isolated from the existing prototype and its production deployment configuration. The new Worker entry point is `apps/api/src/phase0-entry.ts`; the local Wrangler config is `apps/api/wrangler.dev.jsonc`; the empty schema is under `apps/api/migrations/phase0`. The Astro foundation shell is `/phase0/`.
+Phase 0 is isolated from the existing prototype and its production deployment configuration. The new Worker entry point is `apps/api/src/phase0-entry.ts`; the local Wrangler config is `apps/api/wrangler.phase0.dev.jsonc`; the empty schema is under `apps/api/migrations/phase0`. The Astro foundation shell is `/phase0/`.
 
 Production foundations must use a separate, new, empty D1 database. Do not apply Phase 0 migrations to the existing `faaas-prod` database. Phase 0 contains no farmer/agent onboarding, plot capture, GreenScape calls, WhatsApp sending, Zoho sync or payments.
 
@@ -14,7 +14,7 @@ The delivered Meta AI React source and its 23 assets are integrated at the main 
 
 The main UI expects a `POST /actions` contract that the deployed Phase 0 Worker does not provide. Farmer, agent, and waitlist submissions therefore cannot be confirmed as saved in staging yet. See [API.md](API.md) for the exact contract and missing backend routes. The uploaded source is deployed as a staging visual preview at https://faaas-web-staging.pages.dev/; it is not an end-to-end release. The archive still contains prototype-only operational claims that need review before production.
 
-To build with staging configuration after copying `apps/web/.env.staging.example` to `apps/web/.env.staging`:
+For full-app review staging, copy `apps/web/.env.review-staging.example` to `apps/web/.env.staging`. `apps/web/.env.phase0-staging.example` is Phase 0 only; do not use it for the full app. See `apps/web/REVIEW-STAGING-PAGES.md` for the Pages settings plan.
 
 ```powershell
 npm run build:staging --workspace faaas-web

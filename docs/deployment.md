@@ -1,6 +1,6 @@
 # FAaaS deployment
 
-> **Historical prototype rollout notes.** This file records earlier deployment and feature work in the repository and was not reverified as part of the Phase 0 foundations task. Do not treat the URLs, cloud resource states, integrations, model health, or application flows below as current verification. The production requirements documents and `docs/DECISIONS.md` govern Phase 0; its local/staging path is isolated and documented in `docs/RUNBOOK.md`.
+> **Quarantined historical rollout notes. Do not run the commands in this file.** This file records earlier deployment and feature work and is not current deployment guidance. Gate 1B forbids deployment and remote migration applies. The legacy production Wrangler config is renamed and Phase 0 configs are quarantined under explicit names. Treat all URLs, cloud resource states, integrations, model health, and application flows below as unverified historical claims.
 
 ## Current implementation boundary
 
@@ -33,7 +33,7 @@ npx wrangler@latest queues create faaas-zoho-sync
 npx wrangler@latest kv namespace create CONFIG
 ```
 
-Set returned D1/KV IDs in `apps/api/wrangler.toml`, then from `apps/api`:
+Set returned D1/KV IDs in `apps/api/wrangler.legacy-production.toml`, then from `apps/api`:
 
 ```powershell
 npm install
@@ -143,7 +143,7 @@ npx wrangler r2 bucket cors set faaas-assets-prod --file r2-cors.json
 
 If the bucket already has CORS rules, merge the origins/methods/headers from `r2-cors.json` into the existing policy before applying it. This preserves other clients' access.
 
-`R2_ENDPOINT_URL` and `R2_BUCKET` are non-secret Worker vars in `wrangler.toml`.
+`R2_ENDPOINT_URL` and `R2_BUCKET` are non-secret Worker vars in `wrangler.legacy-production.toml`.
 
 The previous Worker version observed during this rollout was `d522d576-0e82-49a0-bd7b-8802f5175f42`; from `apps/api`, roll back with `npx wrangler rollback d522d576-0e82-49a0-bd7b-8802f5175f42`. The previous Pages production deployment is `7ac3a4c9-29e1-4d3d-9549-f573f9d0f2d7`. Pages rollback is available through the Cloudflare dashboard or API:
 
@@ -158,7 +158,7 @@ Do not change production DNS until staging and workers.dev smoke checks pass and
 
 ## Cloudflare deployment check (2026-12-21)
 
-- Wrangler authenticated to account `Sologid Technology Hub` (`cb4b122bccb123443f742b8795c87f0e`). Existing D1, R2, queues and KV resources matched `apps/api/wrangler.toml`; no duplicates were created.
+- Wrangler authenticated to account `Sologid Technology Hub` (`cb4b122bccb123443f742b8795c87f0e`). Existing D1, R2, queues and KV resources matched `apps/api/wrangler.legacy-production.toml`; no duplicates were created.
 - Remote D1 migration status reported no pending migrations. A read-only remote schema query confirmed the expected tables and indexes.
 - A temporary object was uploaded to the remote `faaas-assets-prod` bucket, downloaded with a matching SHA-256, and deleted after verification.
 - `npm run build` passed in both `apps/api` and `apps/web`.

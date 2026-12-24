@@ -11,9 +11,9 @@ const state = await mkdtemp(path.join(os.tmpdir(), 'faaas-phase0-'));
 const persist = path.join(state, 'persist');
 const port = 18000 + (process.pid % 10000);
 let logs = '';
-const migration = spawnSync(process.execPath, [wrangler, 'd1', 'migrations', 'apply', 'faaas-phase0-local', '--local', '--config', 'wrangler.dev.jsonc', '--persist-to', persist, '--force'], { cwd: path.join(root, 'apps', 'api'), encoding: 'utf8', env: { ...process.env, XDG_CONFIG_HOME: path.join(state, 'xdg'), WRANGLER_SEND_METRICS: 'false' } });
+const migration = spawnSync(process.execPath, [wrangler, 'd1', 'migrations', 'apply', 'faaas-phase0-local', '--local', '--config', 'wrangler.phase0.dev.jsonc', '--persist-to', persist, '--force'], { cwd: path.join(root, 'apps', 'api'), encoding: 'utf8', env: { ...process.env, XDG_CONFIG_HOME: path.join(state, 'xdg'), WRANGLER_SEND_METRICS: 'false' } });
 if (migration.status !== 0) throw new Error(`local D1 migration failed:\n${migration.stdout}\n${migration.stderr}`);
-const proc = spawn(process.execPath, [wrangler, 'dev', '--config', 'wrangler.dev.jsonc', '--local', '--port', String(port), '--persist-to', path.join(state, 'persist')], {
+const proc = spawn(process.execPath, [wrangler, 'dev', '--config', 'wrangler.phase0.dev.jsonc', '--local', '--port', String(port), '--persist-to', path.join(state, 'persist')], {
   cwd: path.join(root, 'apps', 'api'), env: { ...process.env, XDG_CONFIG_HOME: path.join(state, 'xdg'), WRANGLER_SEND_METRICS: 'false' }, stdio: ['ignore', 'pipe', 'pipe']
 });
 proc.stdout.setEncoding('utf8'); proc.stderr.setEncoding('utf8');

@@ -45,18 +45,7 @@ The project already exists. Verify the Pages URL and API health after deployment
 
 The Phase 0 SR-9 staging release gate is still open. Policy tests pass locally, but route-level SR-9 checks for not-yet-implemented farmer/plot/task/lot/export routes remain pending later phases. Do not claim staging gate passed until the applicable route tests exist and pass.
 
-For a fresh environment only, the staging setup sequence is:
-
-1. Authenticate with `npx wrangler login` and confirm `npx wrangler whoami`.
-2. Create/reuse staging-only resources, then update `apps/api/wrangler.staging.jsonc` with the returned D1 ID.
-3. Set `AUTH_SIGNING_KEY` using Wrangler's prompt. Do not configure a fake SMS/WhatsApp provider.
-4. Apply migration and deploy only against staging:
-
-```powershell
-cd apps/api
-npx wrangler d1 migrations apply faaas-staging --remote --config wrangler.staging.jsonc
-npx wrangler deploy --config wrangler.staging.jsonc
-```
+The Phase 0 `faaas-staging` Worker and its archived config are historical and are not the current release staging target. Do not use Phase 0 configuration for the current release. Current staging work is blocked until review-staging isolation and migration history are verified; use only `wrangler.review-staging.jsonc` after the Gate 1B exit criteria pass.
 
 ## Rollback and recovery
 
