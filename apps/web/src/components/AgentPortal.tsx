@@ -170,6 +170,7 @@ export default function AgentPortal() {
     return (data?.farmers ?? []).filter(farmer => `${farmer.name} ${farmer.phone ?? ''} ${farmer.community ?? ''}`.toLowerCase().includes(needle));
   }, [data, query]);
 
+  const pendingApplications = useMemo(() => (data?.farmer_applications ?? []).filter(application => application.status === 'pending'), [data]);
   const outstandingTasks = data ? data.tasks.filter(task => !task.done).length + data.correction_tasks.length : 0;
   const photoWaiting = data ? data.plots.filter(plot => plot.latest_review_state === 'waiting_main_office').length : 0;
   const photoAccepted = data ? data.plots.filter(plot => plot.latest_review_state === 'accepted').length : 0;
