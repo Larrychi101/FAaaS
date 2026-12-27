@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { consumeInboundWhatsApp } from './index.ts';
+import { consumeInboundWhatsApp, queueConsumerFor } from './index.ts';
 
 type Message={wa_message_id:string;phone_e164:string;payload_json:string;status:string;received_at:string;agent_id?:string|null};
 function whatsappEnv(options:{session?:any;messages?:Message[]}={}) {
@@ -46,6 +46,16 @@ function whatsappEnv(options:{session?:any;messages?:Message[]}={}) {
 }
 const text=(body:string)=>({type:'text',text:{body}});
 const location=(longitude:number,latitude:number)=>({type:'location',location:{longitude,latitude}});
+
+test('queue dispatch recognizes staging and legacy queue names',()=>{
+  assert.equal(queueConsumerFor('greenscape-analysis'),'analysis');
+  assert.equal(queueConsumerFor('faaas-review-staging-analysis'),'analysis');
+  assert.equal(queueConsumerFor('faaas-whatsapp-outbound'),'whatsapp');
+  assert.equal(queueConsumerFor('faaas-review-staging-whatsapp'),'whatsapp');
+  assert.equal(queueConsumerFor('faaas-zoho-sync'),'zoho');
+  assert.equal(queueConsumerFor('faaas-review-staging-zoho'),'zoho');
+  assert.equal(queueConsumerFor('unknown-queue'),null);
+});
 
 test('WhatsApp defaults pins CENTRE then BOUNDARY and applies explicit ISSUE once',async()=>{
   const f=whatsappEnv();

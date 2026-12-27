@@ -2040,4 +2040,39 @@ async function consumeZoho(message: any, env: Env['Bindings']) {
 
 app.get('/', c => c.text('FAaaS API'));
 export { app };
-export default { fetch: app.fetch, async queue(batch: MessageBatch<any>, env: Env['Bindings']) { for (const msg of batch.messages) { try { if (batch.queue === 'greenscape-analysis') await consumeAnalysis(msg, env); else if (batch.queue === 'faaas-whatsapp-outbound') await consumeWhatsApp(msg, env); else if (batch.queue === 'faaas-zoho-sync') await consumeZoho(msg, env); msg.ack(); } catch { if (batch.queue === 'faaas-whatsapp-outbound' && msg.body?.type === 'whatsapp_inbound') { const terminal = msg.attempts >= 3; await env.DB.prepare("UPDATE whatsapp_messages SET status=?,retry_count=retry_count+1,error_code='processing_failed',updated_at=CURRENT_TIMESTAMP WHERE wa_message_id=? AND status='processing'").bind(terminal ? 'quarantined' : 'failed',msg.body.message_id).run().catch(() => {}); if (terminal) msg.ack(); else msg.retry(); } else msg.retry(); } } } };
+
+export type QueueConsumer = 'analysis' | 'whatsapp' | 'zoho';
+
+export function queueConsumerFor(queueName: string): QueueConsumer | null {
+  if (queueName === 'greenscape-analysis' || queueName === 'faaas-review-staging-analysis') return 'analysis';
+  if (queueName === 'faaas-whatsapp-outbound' || queueName === 'faaas-review-staging-whatsapp') return 'whatsapp';
+  if (queueName === 'faaas-zoho-sync' || queueName === 'faaas-review-staging-zoho') return 'zoho';
+  return null;
+}
+
+export default {
+  fetch: app.fetch,
+  async queue(batch: MessageBatch<any>, env: Env['Bindings']) {
+    for (const msg of batch.messages) {
+      try {
+        const consumer = queueConsumerFor(batch.queue);
+        if (consumer === 'analysis') await consumeAnalysis(msg, env);
+        else if (consumer === 'whatsapp') await consumeWhatsApp(msg, env);
+        else if (consumer === 'zoho') await consumeZoho(msg, env);
+        else throw new Error(`unknown_queue:${batch.queue}`);
+        msg.ack();
+      } catch {
+        const consumer = queueConsumerFor(batch.queue);
+        if (consumer === 'whatsapp' && msg.body?.type === 'whatsapp_inbound') {
+          const terminal = msg.attempts >= 3;
+          await env.DB.prepare("UPDATE whatsapp_messages SET status=?,retry_count=retry_count+1,error_code='processing_failed',updated_at=CURRENT_TIMESTAMP WHERE wa_message_id=? AND status='processing'")
+            .bind(terminal ? 'quarantined' : 'failed', msg.body.message_id).run().catch(() => {});
+          if (terminal) msg.ack();
+          else msg.retry();
+        } else {
+          msg.retry();
+        }
+      }
+    }
+  }
+};
