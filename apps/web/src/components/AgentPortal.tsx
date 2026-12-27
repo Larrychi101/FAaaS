@@ -11,7 +11,7 @@ type AgentDashboard = {
   farmer_applications: Array<{ id: string; status: string; profile: { name: string; phone: string; crop: string; otherCrop?: string; claimedAreaHa: number; village: string; ward: string; clan: string; autonomousCommunity: string; language: string }; postcode?: string | null; postcode_result?: unknown; created_at: string }>;
   farmers: Array<{ id: string; name: string; phone?: string; community?: string; plot_count: number }>;
   plots: Array<{ id: string; farmer_id: string; farmer_name: string; crop: string; claimed_area_ha: number; community?: string; profile?: any; latest_job_id?: string; latest_job_status?: string; latest_review_state?: string; review_flags: unknown[] }>;
-  tasks: Array<{ id: string; title: string; detail?: string; time?: string; done?: boolean }>;
+  tasks: Array<{ id: string; title: string; detail?: string; time?: string; done?: boolean; status?: string; taskType?: string; facId?: string }>;
   correction_tasks: Array<{ id: string; job_id: string; plot_id: string; farmer_id: string; farmer_name: string; title: string; reason: string; status: string; open_pins: number }>;
 };
 class AgentApiError extends Error { constructor(message: string, readonly status: number) { super(message); } }
@@ -61,6 +61,7 @@ export default function AgentPortal() {
   const [whatsappLink, setWhatsappLink] = useState('');
   const [whatsappLinkBusy, setWhatsappLinkBusy] = useState(false);
   const [whatsappLinkError, setWhatsappLinkError] = useState('');
+  const [taskBusy, setTaskBusy] = useState(false);
 
   function expireSession(message = 'Your session expired. Sign in again.') {
     setToken(null); setData(null); setCorrectionDetails({}); setError(message);
@@ -153,6 +154,19 @@ export default function AgentPortal() {
     setToken(null); setData(null);
   }
 
+  async function updateFieldTask(taskId: string, status: 'in_progress' | 'completed') {
+    const completionNote = status === 'completed' ? window.prompt('Briefly note the field work completed (at least 10 characters).') || '' : '';
+    if (status === 'completed' && completionNote.trim().length < 10) return;
+    setTaskBusy(true); setError('');
+    try {
+      const response = await fetch(`${API}/v1/agent/tasks/${encodeURIComponent(taskId)}/status`, { method: 'POST', credentials: 'include', headers: { 'content-type': 'application/json', 'X-FAaaS-CSRF': '1' }, body: JSON.stringify({ status, completion_note: completionNote }) });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.message || result.error || `Request failed (${response.status}).`);
+      if (token) await refresh(token);
+    } catch (reason) { setError(messageForError(reason, 'Could not update the field task.')); }
+    finally { setTaskBusy(false); }
+  }
+
   async function createWhatsAppLink() {
     setWhatsappLinkBusy(true); setWhatsappLinkError(''); setWhatsappLink('');
     try {
@@ -219,7 +233,7 @@ export default function AgentPortal() {
             <div className="mb-3 flex flex-wrap items-center justify-between gap-3"><h2 className="font-display text-2xl font-black">Spots to check</h2><button onClick={() => setActiveSection('photo')} className="rounded-full bg-[#F2C94C] px-4 py-2.5 text-sm font-extrabold text-[#3A2A00]">Send Photo or Report</button></div>
             <div className="grid gap-4 md:grid-cols-2">{data.correction_tasks.map(task => <article key={task.id} className={card}><div className="flex items-start justify-between gap-3"><h3 className="font-display text-lg font-bold">{task.farmer_name} farm</h3><span className="rounded-full bg-[#FFF3C4] px-3 py-1 text-xs font-extrabold text-[#745900]">{task.status === 'in_progress' ? 'Started' : 'Spot to check'}</span></div><p className="mt-2 font-semibold">Main Office marked a spot to check.</p><p className="mt-1 text-sm leading-relaxed text-[#5A6E63]">{task.reason}</p><div className="mt-4 flex flex-wrap gap-2"><button disabled={correctionBusy || task.status === 'in_progress'} onClick={() => void updateCorrectionTask(task.id, 'in_progress')} className="rounded-full bg-[#1A7A4A] px-4 py-2.5 text-xs font-extrabold text-white disabled:opacity-60">{task.status === 'in_progress' ? 'Work started' : 'Start Work'}</button><button disabled={correctionBusy} onClick={() => void openCorrection(task.id, task.job_id)} className="rounded-full border border-[#DCE9DF] px-4 py-2.5 text-xs font-extrabold">{correctionDetails[task.id] ? 'Refresh check' : 'Open check and pins'}</button><button onClick={() => setActiveSection('photo')} className="rounded-full border border-[#DCE9DF] px-4 py-2.5 text-xs font-extrabold">Send Photo or Report</button></div>{correctionDetails[task.id] && <div className="mt-4 space-y-2">{correctionDetails[task.id].pins?.map((pin: any) => <div key={pin.id} className="rounded-2xl bg-[#F2F7F3] p-3"><p className="text-sm font-bold">{pin.note || 'Marked spot to check'} · {pin.status}</p><p className="mt-1 text-xs text-[#65766B]">{Number(pin.latitude).toFixed(5)}, {Number(pin.longitude).toFixed(5)}</p>{['waiting', 'sent_back', 'checking'].includes(pin.status) && <button disabled={correctionBusy} onClick={() => void updateCorrectionPin(task.id, task.job_id, pin.id)} className="mt-2 rounded-full bg-[#1A7A4A] px-3 py-2 text-xs font-extrabold text-white">Mark spot checked</button>}</div>)}<button disabled={correctionBusy || Number(task.open_pins) > 0} onClick={() => void updateCorrectionTask(task.id, 'completed')} className="rounded-full border border-[#DCE9DF] px-3 py-2 text-xs font-extrabold disabled:opacity-50">Mark farm visit complete</button></div>}</article>)}{!data.correction_tasks.length && <article className={`${card} border-dashed text-sm text-[#6A7B70]`}>No spot to check now.</article>}</div>
           </div>
-          <div><h2 className="mb-3 font-display text-2xl font-black">Today Work</h2><div className="grid gap-4 md:grid-cols-2">{data.tasks.map(task => <article key={task.id} className={card}><div className="flex items-start justify-between gap-3"><h3 className="font-display text-lg font-bold">{task.title}</h3><span className={`rounded-full px-3 py-1 text-xs font-extrabold ${task.done ? 'bg-[#E8F2EB] text-[#1A7A4A]' : 'bg-[#FFF3C4] text-[#745900]'}`}>{task.done ? 'Done' : task.time || 'Waiting'}</span></div>{task.detail && <p className="mt-2 text-sm leading-relaxed text-[#5A6E63]">{task.detail}</p>}<div className="mt-4 flex flex-wrap gap-2"><button onClick={() => setActiveSection('farmers')} className="rounded-full bg-[#1A7A4A] px-4 py-2.5 text-xs font-extrabold text-white">Open My Farmers</button><button onClick={() => setActiveSection('photo')} className="rounded-full border border-[#DCE9DF] px-4 py-2.5 text-xs font-extrabold">Send Photo or Report</button></div></article>)}{!data.tasks.length && !data.correction_tasks.length && <p className={`${card} border-dashed text-sm text-[#6A7B70]`}>No work waiting today.</p>}</div></div>
+          <div><h2 className="mb-3 font-display text-2xl font-black">Today Work</h2><div className="grid gap-4 md:grid-cols-2">{data.tasks.map(task => <article key={task.id} className={card}><div className="flex items-start justify-between gap-3"><h3 className="font-display text-lg font-bold">{task.title}</h3><span className={`rounded-full px-3 py-1 text-xs font-extrabold ${task.done ? 'bg-[#E8F2EB] text-[#1A7A4A]' : 'bg-[#FFF3C4] text-[#745900]'}`}>{task.done ? 'Done' : task.status === 'in_progress' ? 'In progress' : task.time || 'Waiting'}</span></div>{task.detail && <p className="mt-2 text-sm leading-relaxed text-[#5A6E63]">{task.detail}</p>}<div className="mt-4 flex flex-wrap gap-2">{!task.done && task.status !== 'in_progress' && <button disabled={taskBusy} onClick={() => void updateFieldTask(task.id, 'in_progress')} className="rounded-full bg-[#1A7A4A] px-4 py-2.5 text-xs font-extrabold text-white disabled:opacity-50">Start task</button>}{!task.done && <button disabled={taskBusy} onClick={() => void updateFieldTask(task.id, 'completed')} className="rounded-full border border-[#DCE9DF] px-4 py-2.5 text-xs font-extrabold disabled:opacity-50">Mark field work complete</button>}<button onClick={() => setActiveSection('farmers')} className="rounded-full bg-[#1A7A4A] px-4 py-2.5 text-xs font-extrabold text-white">Open My Farmers</button><button onClick={() => setActiveSection('photo')} className="rounded-full border border-[#DCE9DF] px-4 py-2.5 text-xs font-extrabold">Send Photo or Report</button></div></article>)}{!data.tasks.length && !data.correction_tasks.length && <p className={`${card} border-dashed text-sm text-[#6A7B70]`}>No work waiting today.</p>}</div></div>
         </section>
 
         <section hidden={activeSection !== 'farmers'}>
