@@ -62,11 +62,16 @@ test('WhatsApp outbound HTTP failure is recorded with a safe provider code',asyn
   const db:any={prepare(sql:string){let params:unknown[]=[];return {bind(...values:unknown[]){params=values;return this;},async first(){if(sql.includes('SELECT agent_id FROM whatsapp_identities'))return {agent_id:'agent-a'};return null;},async run(){writes.push({sql,params});return {success:true,meta:{changes:1}};}};}};
   const env:any={DB:db,WHATSAPP_ACCESS_TOKEN:'test-token',WHATSAPP_PHONE_NUMBER_ID:'phone-id',WHATSAPP_API_VERSION:'v21.0'};
   const originalFetch=globalThis.fetch;
-  globalThis.fetch=async()=>Response.json({error:{code:190,message:'secret-safe-provider-result'}},{status:401});
+  const originalConsoleError=console.error;
+  const logged:unknown[][]=[];
+  globalThis.fetch=async()=>Response.json({error:{code:190,error_subcode:33,type:'GraphMethodException',fbtrace_id:'trace-safe-id',message:'secret-safe-provider-result'}},{status:401});
+  console.error=(...args:unknown[])=>{logged.push(args);};
   try{
-    await assert.rejects(()=>sendWhatsAppText(env,'+2348012345678','confirmation'),/whatsapp_send_failed_401_190/);
-    assert.equal(writes.some(write=>write.sql.includes('INSERT INTO whatsapp_outbound_messages')&&write.params.at(-1)==='whatsapp_send_failed_401_190'),true);
-  }finally{globalThis.fetch=originalFetch;}
+    await assert.rejects(()=>sendWhatsAppText(env,'+2348012345678','confirmation'),/whatsapp_send_failed_401_190_33/);
+    assert.equal(writes.some(write=>write.sql.includes('INSERT INTO whatsapp_outbound_messages')&&write.params.at(-1)==='whatsapp_send_failed_401_190_33'),true);
+    assert.deepEqual(logged[0],['WhatsApp Cloud API outbound request failed',{status:401,code:190,subcode:33,type:'GraphMethodException',fbtrace_id:'trace-safe-id'}]);
+    assert.equal(JSON.stringify(logged).includes('secret-safe-provider-result'),false);
+  }finally{globalThis.fetch=originalFetch;console.error=originalConsoleError;}
 });
 
 test('WhatsApp defaults pins CENTRE then BOUNDARY and applies explicit ISSUE once',async()=>{
