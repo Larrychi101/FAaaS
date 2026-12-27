@@ -368,6 +368,20 @@ app.post('/v1/fac-applications', async c => {
   const coverage = safeStringList(body?.coverage,100,180);
   const warehouses = safeStringList(body?.warehouse_points,30,180);
   const fieldTeam = Array.isArray(body?.field_team) ? body.field_team.filter((item:any) => item && typeof item === 'object').slice(0,100).map((item:any) => ({ name:typeof item.name==='string'?item.name.trim().slice(0,120):'', role:typeof item.role==='string'?item.role.trim().slice(0,80):'', agent_id:typeof item.agent_id==='string'?item.agent_id.trim().slice(0,80):null })) : [];
+  const authorizedUsersInput = body?.authorized_users === undefined ? [] : body.authorized_users;
+  if (!Array.isArray(authorizedUsersInput) || authorizedUsersInput.length > 10) return c.json({ error:'invalid_authorized_users',message:'Provide no more than 10 authorized contacts.' },400);
+  const authorizedUsers = [];
+  for (const person of authorizedUsersInput) {
+    if (!person || typeof person !== 'object' || Array.isArray(person)) return c.json({ error:'invalid_authorized_users',message:'Each authorized contact must include a name, valid email, and supported FAC role.' },400);
+    const name = typeof person.name==='string' ? person.name.trim().slice(0,120) : '';
+    const email = typeof person.email==='string' ? person.email.trim().toLowerCase() : '';
+    const role = typeof person.role==='string' ? person.role : '';
+    if (!name || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email) || email.length>254 || !facRoleNames.has(role)) return c.json({ error:'invalid_authorized_users',message:'Each authorized contact must include a name, valid email, and supported FAC role.' },400);
+    authorizedUsers.push({ name,email,role });
+  }
+  const reportedBoaInput = body?.boa_accreditation_status ?? 'not_recorded';
+  if (typeof reportedBoaInput!=='string' || !['not_recorded','pending','recognized','not_recognized','expired'].includes(reportedBoaInput)) return c.json({ error:'invalid_boa_accreditation_status' },400);
+  const reportedBoaStatus = reportedBoaInput==='not_recorded' ? 'not_provided' : reportedBoaInput;
   const logistics = body?.logistics_capacity && typeof body.logistics_capacity==='object' && !Array.isArray(body.logistics_capacity) ? body.logistics_capacity : {};
   const bankInput = body?.bank_readiness && typeof body.bank_readiness==='object' && !Array.isArray(body.bank_readiness) ? body.bank_readiness : {};
   const bankReadiness = { account_ready:bankInput.account_ready===true, account_name_match:['matched','pending','issue','not_checked'].includes(bankInput.account_name_match)?bankInput.account_name_match:'not_checked', last_four:typeof bankInput.last_four==='string'&&/^\d{4}$/.test(bankInput.last_four)?bankInput.last_four:null };
@@ -378,8 +392,8 @@ app.post('/v1/fac-applications', async c => {
   const limit = await c.env.DB.prepare(`INSERT INTO agent_application_rate_limits(key,count,window_started_at) VALUES(?,1,?) ON CONFLICT(key) DO UPDATE SET count=CASE WHEN datetime(window_started_at,'+1 hour')<=datetime('now') THEN 1 ELSE count+1 END,window_started_at=CASE WHEN datetime(window_started_at,'+1 hour')<=datetime('now') THEN excluded.window_started_at ELSE window_started_at END RETURNING count`).bind(limiterKey,new Date().toISOString()).first<any>();
   if (Number(limit?.count ?? 0)>5) return c.json({ error:'too_many_requests',message:'Too many applications from this connection. Try again later.' },429);
   const organizationId = id(), now = new Date().toISOString();
-  await c.env.DB.prepare(`INSERT INTO fac_organizations(id,company_name,legal_name,registration_number,directors_json,coverage_json,warehouse_points_json,logistics_capacity_json,field_team_json,bank_readiness_json,supporting_documents_json,status,created_at,updated_at)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,'submitted',?,?)`).bind(organizationId,companyName,legalName,registrationNumber,JSON.stringify(directors),JSON.stringify(coverage),JSON.stringify(warehouses),JSON.stringify(logistics),JSON.stringify(fieldTeam),JSON.stringify(bankReadiness),JSON.stringify(docs),now,now).run();
+  await c.env.DB.prepare(`INSERT INTO fac_organizations(id,company_name,legal_name,registration_number,directors_json,coverage_json,warehouse_points_json,logistics_capacity_json,field_team_json,authorized_users_json,bank_readiness_json,supporting_documents_json,reported_boa_accreditation_status,status,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'submitted',?,?)`).bind(organizationId,companyName,legalName,registrationNumber,JSON.stringify(directors),JSON.stringify(coverage),JSON.stringify(warehouses),JSON.stringify(logistics),JSON.stringify(fieldTeam),JSON.stringify(authorizedUsers),JSON.stringify(bankReadiness),JSON.stringify(docs),reportedBoaStatus,now,now).run();
   await writeAudit(c.env.DB,{id:'public-fac-application',email:'public-application'},'fac.application_submitted','fac_organization',organizationId,{ status:'submitted' });
   return c.json({ application_id:organizationId,status:'submitted',message:'Application received for Main Office review.' },201);
 });
@@ -387,8 +401,8 @@ app.post('/v1/fac-applications', async c => {
 app.get('/v1/hq/fac-organizations', async c => {
   const user = await sessionUser(c);
   if (!user || user.role!=='hq') return c.json({ error:'unauthorized' },401);
-  const rows = await c.env.DB.prepare(`SELECT id,company_name,legal_name,registration_number,directors_json,coverage_json,warehouse_points_json,logistics_capacity_json,field_team_json,bank_readiness_json,supporting_documents_json,boa_accreditation_status,status,review_reason,created_at,updated_at,reviewed_by,reviewed_at FROM fac_organizations ORDER BY updated_at DESC LIMIT 500`).all<any>();
-  return c.json({ organizations:(rows.results ?? []).map((row:any)=>({ ...row,directors:JSON.parse(row.directors_json||'[]'),coverage:JSON.parse(row.coverage_json||'[]'),warehouse_points:JSON.parse(row.warehouse_points_json||'[]'),logistics_capacity:JSON.parse(row.logistics_capacity_json||'{}'),field_team:JSON.parse(row.field_team_json||'[]'),bank_readiness:JSON.parse(row.bank_readiness_json||'{}'),supporting_documents:JSON.parse(row.supporting_documents_json||'[]') })) });
+  const rows = await c.env.DB.prepare(`SELECT id,company_name,legal_name,registration_number,directors_json,coverage_json,warehouse_points_json,logistics_capacity_json,field_team_json,authorized_users_json,bank_readiness_json,supporting_documents_json,boa_accreditation_status,reported_boa_accreditation_status,status,review_reason,created_at,updated_at,reviewed_by,reviewed_at FROM fac_organizations ORDER BY updated_at DESC LIMIT 500`).all<any>();
+  return c.json({ organizations:(rows.results ?? []).map((row:any)=>({ ...row,directors:JSON.parse(row.directors_json||'[]'),coverage:JSON.parse(row.coverage_json||'[]'),warehouse_points:JSON.parse(row.warehouse_points_json||'[]'),logistics_capacity:JSON.parse(row.logistics_capacity_json||'{}'),field_team:JSON.parse(row.field_team_json||'[]'),authorized_users:JSON.parse(row.authorized_users_json||'[]'),bank_readiness:JSON.parse(row.bank_readiness_json||'{}'),supporting_documents:JSON.parse(row.supporting_documents_json||'[]') })) });
 });
 
 app.patch('/v1/hq/fac-organizations/:fac_id/status', async c => {

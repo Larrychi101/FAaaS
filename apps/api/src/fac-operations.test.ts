@@ -4,6 +4,7 @@ import { app } from './index.ts';
 
 function facEnv(options: { role?: 'fac' | 'agent'; facId?: string; facRole?: string; cohortId?: string } = {}) {
   const bound: unknown[][] = [];
+  const statements: Array<{ sql: string; params: unknown[] }> = [];
   const db = {
     prepare(sql: string) {
       let params: unknown[] = [];
@@ -18,11 +19,11 @@ function facEnv(options: { role?: 'fac' | 'agent'; facId?: string; facRole?: str
           return null;
         },
         async all() { return { results: [] }; },
-        async run() { return { success: true }; }
+        async run() { statements.push({ sql, params: [...params] }); return { success: true }; }
       };
     }
   } as any;
-  return { DB: db, bound, FAC_OPERATIONS_ENABLED: 'true', BOA_PAYMENTS_ENABLED: 'true', PERFORMANCE_REVIEW_ENABLED: 'true', CONFIG: { async get() { return null; } } as any };
+  return { DB: db, bound, statements, FAC_OPERATIONS_ENABLED: 'true', BOA_PAYMENTS_ENABLED: 'true', PERFORMANCE_REVIEW_ENABLED: 'true', CONFIG: { async get() { return null; } } as any };
 }
 
 test('FAC dashboard requires an active FAC session and does not expose another organization id parameter', async () => {
@@ -53,6 +54,47 @@ test('public FAC application remains closed when its feature flag is off', async
   const fixture = facEnv(); fixture.FAC_OPERATIONS_ENABLED = undefined;
   const response = await app.request('/v1/fac-applications', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' }, fixture as any);
   assert.equal(response.status, 503);
+});
+
+test('public FAC application persists requested contacts and keeps applicant BOA claims unverified', async () => {
+  const fixture = facEnv();
+  const response = await app.request('/v1/fac-applications', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      company_name: 'Synthetic FAC',
+      legal_name: 'Synthetic FAC Limited',
+      registration_number: 'SYNTHETIC-001',
+      coverage: ['Abia'],
+      authorized_users: [{ name: 'Test Contact', email: 'contact@example.invalid', role: 'fac_admin' }],
+      boa_accreditation_status: 'recognized'
+    })
+  }, fixture as any);
+  assert.equal(response.status, 201);
+  const insert = fixture.statements.find(statement => statement.sql.includes('INSERT INTO fac_organizations'));
+  assert.ok(insert);
+  assert.match(insert.sql, /authorized_users_json/);
+  assert.match(insert.sql, /reported_boa_accreditation_status/);
+  assert.doesNotMatch(insert.sql, /,\s*boa_accreditation_status\s*,/);
+  assert.deepEqual(JSON.parse(String(insert.params[9])), [{ name: 'Test Contact', email: 'contact@example.invalid', role: 'fac_admin' }]);
+  assert.equal(insert.params[12], 'recognized');
+});
+
+test('public FAC application rejects malformed requested contacts without creating an organization', async () => {
+  const fixture = facEnv();
+  const response = await app.request('/v1/fac-applications', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      company_name: 'Synthetic FAC',
+      legal_name: 'Synthetic FAC Limited',
+      registration_number: 'SYNTHETIC-001',
+      coverage: ['Abia'],
+      authorized_users: [{ name: 'Test Contact', email: 'invalid-email', role: 'fac_admin' }]
+    })
+  }, fixture as any);
+  assert.equal(response.status, 400);
+  assert.equal(fixture.statements.some(statement => statement.sql.includes('INSERT INTO fac_organizations')), false);
 });
 
 test('FAC operations flag pauses Main Office FAC endpoints', async () => {
