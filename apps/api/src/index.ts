@@ -65,6 +65,12 @@ async function featureEnabled(env: Env['Bindings'], name: FeatureName): Promise<
   } catch { return false; }
   return (env as any)[name] === 'true';
 }
+app.use('*', async (c, next) => {
+  if (c.req.path.startsWith('/v1/hq/fac-') && !(await featureEnabled(c.env, 'FAC_OPERATIONS_ENABLED'))) {
+    return c.json({ error: 'fac_operations_paused' }, 503);
+  }
+  return next();
+});
 async function featureStates(env: Env['Bindings']) {
   return Object.fromEntries(await Promise.all(featureNames.map(async name => [name,await featureEnabled(env,name)])));
 }
@@ -342,6 +348,9 @@ app.post('/v1/aggregators/:aggregator_id/credentials', async c => {
 const facRoleNames = new Set(['fac_admin','operations_manager','field_supervisor','storekeeper','aggregation_officer','finance_officer','viewer']);
 const facInventoryRoles = new Set(['fac_admin','operations_manager','storekeeper']);
 const facFieldRoles = new Set(['fac_admin','operations_manager','field_supervisor']);
+const facAggregationRoles = new Set(['fac_admin','operations_manager','field_supervisor','aggregation_officer']);
+const facSalesRoles = new Set(['fac_admin','operations_manager','finance_officer']);
+const facPerformanceReadRoles = new Set(['fac_admin','operations_manager','field_supervisor']);
 const facOrgStatuses = new Set(['draft','submitted','under_review','approved','suspended','rejected']);
 const facPipelineStatuses = new Set(['presented','screening','verified','submitted_to_boa','approved','rejected','waitlisted','withdrawn']);
 const safeStringList = (value: unknown, maxItems = 30, maxLength = 160) => Array.isArray(value)
@@ -465,9 +474,14 @@ app.get('/v1/hq/fac-allocations', async c => {
   const user=await sessionUser(c); if (!user||user.role!=='hq') return c.json({error:'unauthorized'},401);
   const facId=c.req.query('fac_id');
   const rows=facId
-    ? await c.env.DB.prepare('SELECT * FROM fac_allocations WHERE fac_id=? ORDER BY updated_at DESC LIMIT 500').bind(facId).all<any>()
-    : await c.env.DB.prepare('SELECT * FROM fac_allocations ORDER BY updated_at DESC LIMIT 500').all<any>();
-  return c.json({allocations:(rows.results??[]).map((row:any)=>({...row,input_package:JSON.parse(row.input_package_json||'{}'),conditions:JSON.parse(row.conditions_json||'[]')}))});
+    ? await c.env.DB.prepare('SELECT a.*,o.company_name,p.profile_json,c.programme_name,c.crop FROM fac_allocations a JOIN fac_organizations o ON o.id=a.fac_id JOIN fac_farmer_pipeline p ON p.id=a.pipeline_id JOIN fac_cohorts c ON c.id=a.cohort_id WHERE a.fac_id=? ORDER BY a.updated_at DESC LIMIT 500').bind(facId).all<any>()
+    : await c.env.DB.prepare('SELECT a.*,o.company_name,p.profile_json,c.programme_name,c.crop FROM fac_allocations a JOIN fac_organizations o ON o.id=a.fac_id JOIN fac_farmer_pipeline p ON p.id=a.pipeline_id JOIN fac_cohorts c ON c.id=a.cohort_id ORDER BY a.updated_at DESC LIMIT 500').all<any>();
+  const allocations=(rows.results??[]).map((row:any)=>({...row,farmer:JSON.parse(row.profile_json||'{}'),input_package:JSON.parse(row.input_package_json||'{}'),conditions:JSON.parse(row.conditions_json||'[]')}));
+  const ids=allocations.map((row:any)=>row.id);
+  const inputLines:any[]=[];
+  for (let offset=0;offset<ids.length;offset+=80) { const chunk=ids.slice(offset,offset+80); const page=await c.env.DB.prepare(`SELECT l.id,l.allocation_id,l.item_id,l.approved_quantity,i.item_name,i.unit FROM fac_allocation_inputs l JOIN fac_inventory_items i ON i.id=l.item_id WHERE l.allocation_id IN (${chunk.map(()=>'?').join(',')})`).bind(...chunk).all<any>(); inputLines.push(...(page.results??[])); }
+  const linesByAllocation=new Map<string,any[]>(); for (const line of inputLines) { const list=linesByAllocation.get(line.allocation_id)||[]; list.push(line); linesByAllocation.set(line.allocation_id,list); }
+  return c.json({allocations:allocations.map((row:any)=>({...row,input_lines:linesByAllocation.get(row.id)||[]}))});
 });
 
 app.post('/v1/hq/fac-cohorts', async c => {
@@ -481,7 +495,7 @@ app.post('/v1/hq/fac-cohorts', async c => {
   const farmers=Number(body?.farmer_target??0), hectares=Number(body?.hectare_target??0);
   const gmp=body?.gmp_eligible===true, floor=body?.gmp_floor_price==null||body.gmp_floor_price===''?null:Number(body.gmp_floor_price);
   const interest=body?.interest_rate==null||body.interest_rate===''?null:Number(body.interest_rate);
-  if (!facId||!programme||!season||!crop||!termsVersion||!Number.isInteger(farmers)||farmers<0||!Number.isFinite(hectares)||hectares<0||(interest!==null&&(!Number.isFinite(interest)||interest<0))||(gmp&&(!Number.isFinite(floor)||floor!<=0))) return c.json({ error:'invalid_cohort',message:'Programme, season, crop, terms version, and valid farmer/hectare targets are required. A GMP price is required only when eligibility is confirmed.' },400);
+  if (!facId||!programme||!season||!crop||!termsVersion||!Number.isInteger(farmers)||farmers<0||!Number.isFinite(hectares)||hectares<0||(interest!==null&&(!Number.isFinite(interest)||interest<0))||(gmp&&(floor===null||!Number.isFinite(floor)||floor<=0))) return c.json({ error:'invalid_cohort',message:'Programme, season, crop, terms version, and valid farmer/hectare targets are required. A GMP price is required only when eligibility is confirmed.' },400);
   const org=await c.env.DB.prepare("SELECT id,status FROM fac_organizations WHERE id=? AND status='approved'").bind(facId).first<any>();
   if (!org) return c.json({ error:'approved_fac_required' },409);
   const cohortId=id();
@@ -513,19 +527,24 @@ app.get('/fac/dashboard', async c => {
   if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused',message:'FAC operations access is paused by Main Office.'},503);
   const org=await c.env.DB.prepare("SELECT id,company_name,legal_name,status,boa_accreditation_status,reported_boa_accreditation_status,coverage_json FROM fac_organizations WHERE id=? AND status='approved'").bind(user.fac_id).first<any>();
   if (!org) return c.json({error:'fac_not_approved'},403);
-  const [cohortRows,pipelineRows,allocationRows]=await Promise.all([
+  const [cohortRows,pipelineRows,allocationRows,harvestSummary,forecastSummary]=await Promise.all([
     c.env.DB.prepare('SELECT id,programme_name,season,crop,communities_json,farmer_target,hectare_target,input_package_json,interest_rate,approved_fees_json,status,terms_version,gmp_eligible,gmp_floor_price,repayment_due_date,eligible_sale_routes_json,aggregation_centres_json,settlement_route FROM fac_cohorts WHERE fac_id=? ORDER BY updated_at DESC LIMIT 200').bind(user.fac_id).all<any>(),
     c.env.DB.prepare(`SELECT p.id,p.cohort_id,p.farmer_id,p.profile_json,p.presentation_source,p.afan_chapter,p.presenting_officer,p.agent_id,p.proposed_hectares,p.agreement_status,p.consent_status,p.status,p.verification_status,p.duplicate_flags_json,p.boa_decision_reference,p.created_at,p.updated_at,c.programme_name,c.crop,a.id AS allocation_id FROM fac_farmer_pipeline p JOIN fac_cohorts c ON c.id=p.cohort_id AND c.fac_id=p.fac_id LEFT JOIN fac_allocations a ON a.pipeline_id=p.id WHERE p.fac_id=? ORDER BY p.updated_at DESC LIMIT 500`).bind(user.fac_id).all<any>(),
-    c.env.DB.prepare(`SELECT a.id,a.cohort_id,a.pipeline_id,a.approved_hectares,a.financing_value,a.repayment_obligation,a.repayment_due_date,a.boa_approval_reference,a.conditions_json,a.status,c.programme_name,c.crop FROM fac_allocations a JOIN fac_cohorts c ON c.id=a.cohort_id WHERE a.fac_id=? ORDER BY a.updated_at DESC LIMIT 500`).bind(user.fac_id).all<any>()
+    c.env.DB.prepare(`SELECT a.id,a.cohort_id,a.pipeline_id,a.approved_hectares,a.financing_value,a.repayment_obligation,a.repayment_due_date,a.boa_approval_reference,a.conditions_json,a.status,c.programme_name,c.crop FROM fac_allocations a JOIN fac_cohorts c ON c.id=a.cohort_id WHERE a.fac_id=? ORDER BY a.updated_at DESC LIMIT 500`).bind(user.fac_id).all<any>(),
+    c.env.DB.prepare(`SELECT COUNT(*) AS receipt_count,COALESCE(SUM(r.accepted_quantity_kg),0) AS accepted_harvest_kg,COALESCE(SUM(r.rejected_quantity_kg),0) AS rejected_harvest_kg FROM fac_warehouse_receipts r WHERE r.fac_id=?`).bind(user.fac_id).first<any>(),
+    c.env.DB.prepare(`SELECT COALESCE(SUM(o.expected_yield_min_kg),0) AS expected_harvest_min_kg,COALESCE(SUM(o.expected_yield_max_kg),0) AS expected_harvest_max_kg FROM fac_crop_observations o WHERE o.fac_id=? AND o.id=(SELECT latest.id FROM fac_crop_observations latest WHERE latest.fac_id=o.fac_id AND latest.pipeline_id=o.pipeline_id ORDER BY latest.created_at DESC,latest.id DESC LIMIT 1)`).bind(user.fac_id).first<any>()
   ]);
   const cohorts=(cohortRows.results??[]).map((row:any)=>({...row,communities:JSON.parse(row.communities_json||'[]'),input_package:JSON.parse(row.input_package_json||'{}'),approved_fees:JSON.parse(row.approved_fees_json||'[]'),eligible_sale_routes:JSON.parse(row.eligible_sale_routes_json||'[]'),aggregation_centres:JSON.parse(row.aggregation_centres_json||'[]')}));
   const pipeline=(pipelineRows.results??[]).map((row:any)=>{const profile=JSON.parse(row.profile_json||'{}');return {...row,profile:row.consent_status==='confirmed'?profile:{community:profile.community,crop:profile.crop,lga:profile.lga},duplicate_flags:JSON.parse(row.duplicate_flags_json||'[]')};});
   const allocations=allocationRows.results??[];
+  const allocationIds=allocations.map((row:any)=>row.id); const inputRows:any[]=[];
+  for (let offset=0;offset<allocationIds.length;offset+=80) { const chunk=allocationIds.slice(offset,offset+80); const page=await c.env.DB.prepare(`SELECT l.id,l.allocation_id,l.item_id,l.approved_quantity,i.item_name,i.unit FROM fac_allocation_inputs l JOIN fac_inventory_items i ON i.id=l.item_id WHERE l.fac_id=? AND l.allocation_id IN (${chunk.map(()=>'?').join(',')})`).bind(user.fac_id,...chunk).all<any>(); inputRows.push(...(page.results??[])); }
+  const inputsByAllocation=new Map<string,any[]>(); for (const row of inputRows) { const list=inputsByAllocation.get(row.allocation_id)||[]; list.push(row); inputsByAllocation.set(row.allocation_id,list); }
   const approved=pipeline.filter((row:any)=>row.status==='approved').length;
   const verified=pipeline.filter((row:any)=>row.verification_status==='accepted').length;
   const declaredHectares=pipeline.reduce((sum:number,row:any)=>sum+Number(row.proposed_hectares||0),0);
   const allocatedHectares=allocations.filter((row:any)=>row.status==='approved').reduce((sum:number,row:any)=>sum+Number(row.approved_hectares||0),0);
-  return c.json({ organization:{id:org.id,company_name:org.company_name,legal_name:org.legal_name,status:org.status,boa_accreditation_status:org.boa_accreditation_status,reported_boa_accreditation_status:org.reported_boa_accreditation_status,coverage:JSON.parse(org.coverage_json||'[]')},fac_role:user.fac_role,cohorts,pipeline,allocations,summary:{farmers_presented:pipeline.length,farmers_verified:verified,farmers_approved:approved,declared_hectares:declaredHectares,allocated_hectares:allocatedHectares} });
+  return c.json({ organization:{id:org.id,company_name:org.company_name,legal_name:org.legal_name,status:org.status,boa_accreditation_status:org.boa_accreditation_status,reported_boa_accreditation_status:org.reported_boa_accreditation_status,coverage:JSON.parse(org.coverage_json||'[]')},fac_role:user.fac_role,cohorts,pipeline,allocations:allocations.map((row:any)=>({...row,input_lines:inputsByAllocation.get(row.id)||[]})),summary:{farmers_presented:pipeline.length,farmers_verified:verified,farmers_approved:approved,declared_hectares:declaredHectares,allocated_hectares:allocatedHectares,harvest_receipts:Number(harvestSummary?.receipt_count||0),accepted_harvest_kg:Number(harvestSummary?.accepted_harvest_kg||0),rejected_harvest_kg:Number(harvestSummary?.rejected_harvest_kg||0),expected_harvest_min_kg:Number(forecastSummary?.expected_harvest_min_kg||0),expected_harvest_max_kg:Number(forecastSummary?.expected_harvest_max_kg||0)} });
 });
 
 app.post('/fac/cohorts/:cohort_id/farmers', async c => {
@@ -636,22 +655,35 @@ app.post('/fac/inventory/items/:item_id/events', async c => {
     if (!allocation) return c.json({error:'approved_farmer_input_allocation_required',message:'The farmer must have an active approved BOA allocation and an approved quantity for this item.'},409);
   }
   if (eventType==='acknowledgement') {
-    if (!dispatchEventId||!['otp','whatsapp','signature','thumbprint','witnessed_verbal'].includes(String(acknowledgementMethod))) return c.json({error:'acknowledgement_proof_required'},400);
-    const dispatch=await c.env.DB.prepare("SELECT id,quantity FROM fac_inventory_events WHERE id=? AND fac_id=? AND item_id=? AND event_type='dispatch'").bind(dispatchEventId,user.fac_id,itemId).first<any>();
+    if (!dispatchEventId||!pipelineId||!['otp','whatsapp','signature','thumbprint','witnessed_verbal'].includes(String(acknowledgementMethod))||!acknowledgementReference) return c.json({error:'acknowledgement_proof_required'},400);
+    const dispatch=await c.env.DB.prepare("SELECT id,quantity,pipeline_id FROM fac_inventory_events WHERE id=? AND fac_id=? AND item_id=? AND event_type='dispatch'").bind(dispatchEventId,user.fac_id,itemId).first<any>();
     if (!dispatch) return c.json({error:'dispatch_not_found'},404);
+    if (dispatch.pipeline_id&&dispatch.pipeline_id!==pipelineId) return c.json({error:'acknowledgement_farmer_mismatch'},409);
+    const eligible=await c.env.DB.prepare(`SELECT p.id FROM fac_farmer_pipeline p JOIN fac_allocations a ON a.pipeline_id=p.id AND a.fac_id=p.fac_id JOIN fac_allocation_inputs l ON l.allocation_id=a.id AND l.item_id=? WHERE p.id=? AND p.fac_id=? AND p.status='approved' AND p.consent_status='confirmed' AND a.status='approved'`).bind(itemId,pipelineId,user.fac_id).first<any>();
+    if (!eligible) return c.json({error:'approved_farmer_input_allocation_required'},409);
     const priorAcknowledged=await c.env.DB.prepare("SELECT COALESCE(SUM(quantity),0) AS quantity FROM fac_inventory_events WHERE dispatch_event_id=? AND event_type='acknowledgement'").bind(dispatchEventId).first<any>();
     if (Number(priorAcknowledged?.quantity??0)+quantity>Number(dispatch.quantity)) return c.json({error:'acknowledgement_exceeds_dispatch'},422);
   }
   const quantityDelta=eventType==='received'||eventType==='return'?quantity:eventType==='acknowledgement'?0:-quantity;
   let allocationInput:any=null;
   if (eventType==='dispatch'&&destinationType==='farmer') allocationInput=await c.env.DB.prepare(`SELECT l.approved_quantity,a.id AS allocation_id FROM fac_allocation_inputs l JOIN fac_allocations a ON a.id=l.allocation_id WHERE l.fac_id=? AND l.item_id=? AND a.pipeline_id=? AND a.status='approved'`).bind(user.fac_id,itemId,pipelineId).first<any>();
+  else if (eventType==='dispatch') allocationInput=await c.env.DB.prepare(`SELECT COALESCE(SUM(l.approved_quantity),0) AS approved_quantity FROM fac_allocation_inputs l JOIN fac_allocations a ON a.id=l.allocation_id AND a.fac_id=l.fac_id JOIN fac_farmer_pipeline p ON p.id=a.pipeline_id AND p.fac_id=a.fac_id JOIN fac_cohorts c ON c.id=a.cohort_id AND c.fac_id=a.fac_id WHERE l.fac_id=? AND l.item_id=? AND a.status='approved' AND p.status='approved' AND p.consent_status='confirmed' AND c.status='active' AND (? IS NULL OR a.cohort_id=?)`).bind(user.fac_id,itemId,item.cohort_id,item.cohort_id).first<any>();
+  if (eventType==='dispatch') {
+    const balance=await c.env.DB.prepare('SELECT COALESCE(SUM(quantity_delta),0) AS quantity FROM fac_inventory_events WHERE fac_id=? AND item_id=?').bind(user.fac_id,itemId).first<any>();
+    if (Number(balance?.quantity??0)<quantity) return c.json({error:'insufficient_stock',message:`Only ${Number(balance?.quantity??0)} ${item.unit} are currently available.`},409);
+    const priorDispatch=destinationType==='farmer'
+      ? await c.env.DB.prepare("SELECT COALESCE(SUM(quantity),0) AS quantity FROM fac_inventory_events WHERE fac_id=? AND item_id=? AND pipeline_id=? AND event_type='dispatch'").bind(user.fac_id,itemId,pipelineId).first<any>()
+      : await c.env.DB.prepare("SELECT COALESCE(SUM(quantity),0) AS quantity FROM fac_inventory_events WHERE fac_id=? AND item_id=? AND event_type='dispatch'").bind(user.fac_id,itemId).first<any>();
+    if (Number(priorDispatch?.quantity??0)+quantity>Number(allocationInput?.approved_quantity??0)) return c.json({error:'approved_input_quantity_exceeded',message:'This dispatch would exceed approved farmer input quantities.'},422);
+  }
   const eventId=id();
   const inserted=await c.env.DB.prepare(`INSERT INTO fac_inventory_events(id,fac_id,item_id,cohort_id,pipeline_id,agent_id,event_type,quantity,quantity_delta,destination_type,destination_ref,dispatch_event_id,acknowledgement_method,acknowledgement_reference,supplier_reference,reason,idempotency_key,actor_id)
     SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE
     (SELECT COALESCE(SUM(quantity_delta),0) FROM fac_inventory_events WHERE fac_id=? AND item_id=?)+? >= 0
+    AND (?!='dispatch' OR (SELECT COALESCE(SUM(quantity),0) FROM fac_inventory_events WHERE fac_id=? AND item_id=? AND event_type='dispatch')+?<=?)
     AND (?!='farmer' OR ?!='dispatch' OR (SELECT COALESCE(SUM(quantity),0) FROM fac_inventory_events WHERE fac_id=? AND item_id=? AND pipeline_id=? AND event_type='dispatch')+?<=?)
     AND (?!='acknowledgement' OR (SELECT COALESCE(SUM(quantity),0) FROM fac_inventory_events WHERE dispatch_event_id=? AND event_type='acknowledgement')+?<=(SELECT quantity FROM fac_inventory_events WHERE id=? AND fac_id=? AND item_id=? AND event_type='dispatch'))
-    RETURNING id`).bind(eventId,user.fac_id,itemId,item.cohort_id,pipelineId,agentId,eventType,quantity,quantityDelta,destinationType,destinationRef,dispatchEventId,acknowledgementMethod,acknowledgementReference,supplierReference,reason||null,idempotencyKey,user.id,user.fac_id,itemId,quantityDelta,destinationType,eventType,user.fac_id,itemId,pipelineId,quantity,Number(allocationInput?.approved_quantity??1e18),eventType,dispatchEventId,quantity,dispatchEventId,user.fac_id,itemId).first<any>();
+    RETURNING id`).bind(eventId,user.fac_id,itemId,item.cohort_id,pipelineId,agentId,eventType,quantity,quantityDelta,destinationType,destinationRef,dispatchEventId,acknowledgementMethod,acknowledgementReference,supplierReference,reason||null,idempotencyKey,user.id,user.fac_id,itemId,quantityDelta,eventType,user.fac_id,itemId,quantity,Number(allocationInput?.approved_quantity??0),destinationType,eventType,user.fac_id,itemId,pipelineId,quantity,Number(allocationInput?.approved_quantity??0),eventType,dispatchEventId,quantity,dispatchEventId,user.fac_id,itemId).first<any>();
   if (!inserted) return c.json({error:eventType==='dispatch'&&destinationType==='farmer'?'approved_input_quantity_exceeded':'insufficient_stock_or_duplicate_event'},409);
   await c.env.DB.prepare('UPDATE fac_inventory_items SET updated_at=CURRENT_TIMESTAMP WHERE id=? AND fac_id=?').bind(itemId,user.fac_id).run();
   await writeAudit(c.env.DB,user,`fac.inventory.${eventType}`,'fac_inventory_item',itemId,{event_id:eventId,fac_id:user.fac_id,quantity,event_type:eventType,pipeline_id:pipelineId,destination_type:destinationType,reason:reason||null});
@@ -825,6 +857,385 @@ app.post('/v1/hq/fac-allocations/:allocation_id/input-lines', async c => {
     ON CONFLICT(allocation_id,item_id) DO UPDATE SET approved_quantity=excluded.approved_quantity,approved_by=excluded.approved_by,updated_at=CURRENT_TIMESTAMP`).bind(lineId,allocation.fac_id,allocation.id,itemId,quantity,user.id).run();
   await writeAudit(c.env.DB,user,'fac.allocation_input_approved','fac_allocation_input',lineId,{fac_id:allocation.fac_id,allocation_id:allocation.id,item_id:itemId,approved_quantity:quantity});
   return c.json({allocation_id:allocation.id,item_id:itemId,approved_quantity:quantity},201);
+});
+
+app.get('/fac/harvest', async c => {
+  const user=await sessionUser(c); if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
+  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
+  const [bookingRows,receiptRows]=await Promise.all([
+    c.env.DB.prepare(`SELECT b.id,b.fac_id,b.cohort_id,b.pipeline_id,b.aggregation_centre,b.scheduled_for,b.farmer_lot_reference,b.status,b.created_at,c.programme_name,c.crop,p.profile_json,p.consent_status FROM fac_harvest_bookings b JOIN fac_cohorts c ON c.id=b.cohort_id AND c.fac_id=b.fac_id JOIN fac_farmer_pipeline p ON p.id=b.pipeline_id AND p.fac_id=b.fac_id WHERE b.fac_id=? ORDER BY b.scheduled_for DESC LIMIT 500`).bind(user.fac_id).all<any>(),
+    c.env.DB.prepare(`SELECT r.id,r.cohort_id,r.pipeline_id,r.booking_id,r.receipt_number,r.farmer_lot_reference,r.gross_weight_kg,r.tare_weight_kg,r.net_weight_kg,r.moisture_percent,r.grade,r.accepted_quantity_kg,r.rejected_quantity_kg,r.rejection_reason,r.receiving_officer,r.farmer_acknowledgement_method,r.farmer_acknowledgement_reference,r.received_at,r.created_at,c.programme_name,c.crop,p.profile_json,p.consent_status FROM fac_warehouse_receipts r JOIN fac_cohorts c ON c.id=r.cohort_id AND c.fac_id=r.fac_id JOIN fac_farmer_pipeline p ON p.id=r.pipeline_id AND p.fac_id=r.fac_id WHERE r.fac_id=? ORDER BY r.received_at DESC LIMIT 500`).bind(user.fac_id).all<any>()
+  ]);
+  const bookings=(bookingRows.results??[]).map((row:any)=>{const profile=JSON.parse(row.profile_json||'{}');return {...row,farmer_label:row.consent_status==='confirmed'?profile.name:'Farmer details pending consent'};});
+  const receipts=(receiptRows.results??[]).map((row:any)=>{const profile=JSON.parse(row.profile_json||'{}');return {...row,farmer_label:row.consent_status==='confirmed'?profile.name:'Farmer details pending consent'};});
+  return c.json({bookings,receipts});
+});
+
+app.post('/fac/harvest/bookings', async c => {
+  const user=await sessionUser(c); if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
+  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
+  if (!facAggregationRoles.has(String(user.fac_role))) return c.json({error:'forbidden'},403);
+  let body:any; try { body=await c.req.json(); } catch { return c.json({error:'invalid_json'},400); }
+  const pipelineId=typeof body?.pipeline_id==='string'?body.pipeline_id:'', centre=typeof body?.aggregation_centre==='string'?body.aggregation_centre.trim().slice(0,180):'', scheduled=typeof body?.scheduled_for==='string'?body.scheduled_for:'';
+  const key=c.req.header('idempotency-key')?.trim()||'';
+  if (!pipelineId||!centre||!scheduled||!Number.isFinite(Date.parse(scheduled))||key.length<8||key.length>120) return c.json({error:'invalid_harvest_booking'},400);
+  const prior=await c.env.DB.prepare('SELECT id,status FROM fac_harvest_bookings WHERE fac_id=? AND idempotency_key=?').bind(user.fac_id,key).first<any>();
+  if (prior) return c.json({booking_id:prior.id,status:prior.status},200);
+  const pipeline=await c.env.DB.prepare(`SELECT p.id,p.fac_id,p.cohort_id,p.status,p.consent_status,p.verification_status,c.status AS cohort_status,c.aggregation_centres_json FROM fac_farmer_pipeline p JOIN fac_cohorts c ON c.id=p.cohort_id AND c.fac_id=p.fac_id WHERE p.id=? AND p.fac_id=?`).bind(pipelineId,user.fac_id).first<any>();
+  if (!pipeline||pipeline.status!=='approved'||pipeline.consent_status!=='confirmed'||pipeline.verification_status!=='accepted'||pipeline.cohort_status!=='active') return c.json({error:'approved_verified_farmer_required'},409);
+  let centres:any[]=[]; try { centres=JSON.parse(pipeline.aggregation_centres_json||'[]'); } catch {}
+  if (!centres.some(value=>typeof value==='string'&&value.trim().toLowerCase()===centre.toLowerCase())) return c.json({error:'aggregation_centre_not_configured'},422);
+  const bookingId=id();
+  await c.env.DB.prepare(`INSERT INTO fac_harvest_bookings(id,fac_id,cohort_id,pipeline_id,aggregation_centre,scheduled_for,farmer_lot_reference,idempotency_key,created_by) VALUES(?,?,?,?,?,?,?,?,?)`).bind(bookingId,user.fac_id,pipeline.cohort_id,pipelineId,centre,new Date(scheduled).toISOString(),typeof body?.farmer_lot_reference==='string'?body.farmer_lot_reference.trim().slice(0,120)||null:null,key,user.id).run();
+  await writeAudit(c.env.DB,user,'fac.harvest_booking_created','fac_harvest_booking',bookingId,{fac_id:user.fac_id,cohort_id:pipeline.cohort_id,pipeline_id:pipelineId,aggregation_centre:centre,scheduled_for:new Date(scheduled).toISOString()});
+  return c.json({booking_id:bookingId,status:'scheduled'},201);
+});
+
+app.post('/fac/harvest/bookings/:booking_id/receipt', async c => {
+  const user=await sessionUser(c); if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
+  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
+  if (!facAggregationRoles.has(String(user.fac_role))) return c.json({error:'forbidden'},403);
+  let body:any; try { body=await c.req.json(); } catch { return c.json({error:'invalid_json'},400); }
+  const receiptNumber=typeof body?.receipt_number==='string'?body.receipt_number.trim().slice(0,100):'', gross=Number(body?.gross_weight_kg),tare=Number(body?.tare_weight_kg),net=gross-tare,accepted=Number(body?.accepted_quantity_kg),rejected=Number(body?.rejected_quantity_kg),moisture=body?.moisture_percent==null||body.moisture_percent===''?null:Number(body.moisture_percent);
+  const grade=typeof body?.grade==='string'?body.grade.trim().slice(0,80):'',officer=typeof body?.receiving_officer==='string'?body.receiving_officer.trim().slice(0,120):'',rejectReason=typeof body?.rejection_reason==='string'?body.rejection_reason.trim().slice(0,400):'';
+  if (!receiptNumber||!Number.isFinite(gross)||gross<=0||!Number.isFinite(tare)||tare<0||tare>=gross||!Number.isFinite(accepted)||accepted<0||!Number.isFinite(rejected)||rejected<0||accepted+rejected>net+0.01||(moisture!==null&&(!Number.isFinite(moisture)||moisture<0||moisture>100))||!grade||!officer||(rejected>0&&rejectReason.length<4)) return c.json({error:'invalid_warehouse_receipt'},400);
+  const booking=await c.env.DB.prepare(`SELECT b.id,b.fac_id,b.cohort_id,b.pipeline_id,b.status,b.farmer_lot_reference,p.status AS farmer_status,p.consent_status,c.status AS cohort_status FROM fac_harvest_bookings b JOIN fac_farmer_pipeline p ON p.id=b.pipeline_id AND p.fac_id=b.fac_id JOIN fac_cohorts c ON c.id=b.cohort_id AND c.fac_id=b.fac_id WHERE b.id=? AND b.fac_id=?`).bind(c.req.param('booking_id'),user.fac_id).first<any>();
+  if (!booking||booking.status!=='scheduled'||booking.farmer_status!=='approved'||booking.consent_status!=='confirmed'||booking.cohort_status!=='active') return c.json({error:'scheduled_booking_not_found'},409);
+  const existing=await c.env.DB.prepare('SELECT id,receipt_number FROM fac_warehouse_receipts WHERE booking_id=? AND fac_id=?').bind(booking.id,user.fac_id).first<any>();
+  if (existing) return c.json({receipt_id:existing.id,receipt_number:existing.receipt_number,status:'already_recorded'},200);
+  const receiptId=id(),receivedAt=new Date().toISOString();
+  try {
+    await c.env.DB.batch([
+      c.env.DB.prepare(`INSERT INTO fac_warehouse_receipts(id,fac_id,cohort_id,pipeline_id,booking_id,receipt_number,farmer_lot_reference,gross_weight_kg,tare_weight_kg,net_weight_kg,moisture_percent,grade,accepted_quantity_kg,rejected_quantity_kg,rejection_reason,receiving_officer,farmer_acknowledgement_method,farmer_acknowledgement_reference,received_at,created_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(receiptId,user.fac_id,booking.cohort_id,booking.pipeline_id,booking.id,receiptNumber,typeof body?.farmer_lot_reference==='string'?body.farmer_lot_reference.trim().slice(0,120)||null:booking.farmer_lot_reference,gross,tare,net,moisture,grade,accepted,rejected,rejectReason||null,officer,['otp','whatsapp','signature','thumbprint','witnessed_verbal'].includes(body?.farmer_acknowledgement_method)?body.farmer_acknowledgement_method:null,typeof body?.farmer_acknowledgement_reference==='string'?body.farmer_acknowledgement_reference.trim().slice(0,160)||null:null,receivedAt,user.id),
+      c.env.DB.prepare("UPDATE fac_harvest_bookings SET status='received',updated_at=CURRENT_TIMESTAMP WHERE id=? AND fac_id=? AND status='scheduled'").bind(booking.id,user.fac_id)
+    ]);
+  } catch {
+    const raced=await c.env.DB.prepare('SELECT id,receipt_number FROM fac_warehouse_receipts WHERE booking_id=? AND fac_id=?').bind(booking.id,user.fac_id).first<any>();
+    if (raced) return c.json({receipt_id:raced.id,receipt_number:raced.receipt_number,status:'already_recorded'},200);
+    return c.json({error:'receipt_number_conflict_or_write_failed'},409);
+  }
+  await writeAudit(c.env.DB,user,'fac.warehouse_receipt_recorded','fac_warehouse_receipt',receiptId,{fac_id:user.fac_id,cohort_id:booking.cohort_id,pipeline_id:booking.pipeline_id,receipt_number:receiptNumber,net_weight_kg:net,accepted_quantity_kg:accepted,rejected_quantity_kg:rejected});
+  return c.json({receipt_id:receiptId,receipt_number:receiptNumber,status:'received',net_weight_kg:net},201);
+});
+
+app.get('/fac/sales', async c => {
+  const user=await sessionUser(c); if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
+  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
+  const [offerRows,saleRows]=await Promise.all([
+    c.env.DB.prepare(`SELECT o.id,o.receipt_id,o.route_type,o.buyer_name,o.buyer_reference,o.price_per_kg,o.transport_cost,o.storage_cost,o.handling_cost,o.offer_reference,o.created_at,r.receipt_number,r.accepted_quantity_kg FROM fac_sale_offers o JOIN fac_warehouse_receipts r ON r.id=o.receipt_id AND r.fac_id=o.fac_id WHERE o.fac_id=? ORDER BY o.created_at DESC LIMIT 1000`).bind(user.fac_id).all<any>(),
+    c.env.DB.prepare(`SELECT s.id,s.receipt_id,s.offer_id,s.route_type,s.buyer_name,s.buyer_reference,s.quantity_kg,s.price_per_kg,s.expected_gross_proceeds,s.estimated_costs,s.selection_authority,s.selection_reason,s.selected_at,r.receipt_number FROM fac_sales s JOIN fac_warehouse_receipts r ON r.id=s.receipt_id AND r.fac_id=s.fac_id WHERE s.fac_id=? ORDER BY s.selected_at DESC LIMIT 500`).bind(user.fac_id).all<any>()
+  ]);
+  return c.json({offers:offerRows.results??[],sales:saleRows.results??[]});
+});
+
+app.post('/fac/receipts/:receipt_id/offers', async c => {
+  const user=await sessionUser(c); if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
+  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
+  if (!facSalesRoles.has(String(user.fac_role))) return c.json({error:'forbidden'},403);
+  let body:any; try { body=await c.req.json(); } catch { return c.json({error:'invalid_json'},400); }
+  const type=typeof body?.route_type==='string'?body.route_type:'',buyer=typeof body?.buyer_name==='string'?body.buyer_name.trim().slice(0,160):'',price=Number(body?.price_per_kg),transport=Number(body?.transport_cost??0),storage=Number(body?.storage_cost??0),handling=Number(body?.handling_cost??0);
+  if (!['gmp','contracted_offtaker','open_market','processor','other'].includes(type)||!buyer||!Number.isFinite(price)||price<=0||![transport,storage,handling].every(value=>Number.isFinite(value)&&value>=0)) return c.json({error:'invalid_sale_offer'},400);
+  const receipt=await c.env.DB.prepare(`SELECT r.id,r.cohort_id,r.accepted_quantity_kg,c.eligible_sale_routes_json,c.gmp_eligible,c.gmp_floor_price FROM fac_warehouse_receipts r JOIN fac_cohorts c ON c.id=r.cohort_id AND c.fac_id=r.fac_id WHERE r.id=? AND r.fac_id=?`).bind(c.req.param('receipt_id'),user.fac_id).first<any>();
+  if (!receipt||Number(receipt.accepted_quantity_kg)<=0) return c.json({error:'accepted_receipt_not_found'},404);
+  if (await c.env.DB.prepare('SELECT id FROM fac_sales WHERE receipt_id=? AND fac_id=?').bind(receipt.id,user.fac_id).first<any>()) return c.json({error:'lot_already_routed'},409);
+  let eligible:any[]=[]; try { eligible=JSON.parse(receipt.eligible_sale_routes_json||'[]'); } catch {}
+  const norm=(value:string)=>value.toLowerCase().replace(/[^a-z0-9]+/g,'');
+  const canonical=(value:string)=>{const key=norm(value);if(key==='gmp'||key.includes('guaranteedminimumprice'))return 'gmp';if(key.includes('contract')&&key.includes('offtaker'))return 'contracted_offtaker';if(key.includes('openmarket'))return 'open_market';if(key.includes('processor'))return 'processor';if(key==='other'||key.includes('otherapprovedroute'))return 'other';return value;};
+  if (eligible.length&&!eligible.some(value=>typeof value==='string'&&canonical(value)===type)) return c.json({error:'sale_route_not_eligible_for_cohort'},422);
+  if (type==='gmp'&&(Number(receipt.gmp_eligible)!==1||!Number.isFinite(Number(receipt.gmp_floor_price))||price<Number(receipt.gmp_floor_price))) return c.json({error:'gmp_not_confirmed_or_floor_not_met'},422);
+  const offerId=id();
+  await c.env.DB.prepare('INSERT INTO fac_sale_offers(id,fac_id,receipt_id,route_type,buyer_name,buyer_reference,price_per_kg,transport_cost,storage_cost,handling_cost,offer_reference,created_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)').bind(offerId,user.fac_id,receipt.id,type,buyer,typeof body?.buyer_reference==='string'?body.buyer_reference.trim().slice(0,160)||null:null,price,transport,storage,handling,typeof body?.offer_reference==='string'?body.offer_reference.trim().slice(0,160)||null:null,user.id).run();
+  await writeAudit(c.env.DB,user,'fac.sale_offer_recorded','fac_sale_offer',offerId,{fac_id:user.fac_id,receipt_id:receipt.id,route_type:type,buyer_name:buyer,price_per_kg:price,estimated_costs:transport+storage+handling});
+  return c.json({offer_id:offerId,status:'quoted',expected_gross_proceeds:Number(receipt.accepted_quantity_kg)*price,estimated_costs:transport+storage+handling},201);
+});
+
+app.post('/fac/receipts/:receipt_id/sale', async c => {
+  const user=await sessionUser(c); if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
+  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
+  if (!facSalesRoles.has(String(user.fac_role))) return c.json({error:'forbidden'},403);
+  let body:any; try { body=await c.req.json(); } catch { return c.json({error:'invalid_json'},400); }
+  const offerId=typeof body?.offer_id==='string'?body.offer_id:'',authority=typeof body?.selection_authority==='string'?body.selection_authority:'',reason=typeof body?.selection_reason==='string'?body.selection_reason.trim().slice(0,500):'';
+  if (!offerId||!['fac_management','farmer_choice','programme_terms'].includes(authority)||reason.length<10) return c.json({error:'selection_authority_and_reason_required'},400);
+  const receipt=await c.env.DB.prepare(`SELECT r.id,r.fac_id,r.cohort_id,r.accepted_quantity_kg FROM fac_warehouse_receipts r WHERE r.id=? AND r.fac_id=?`).bind(c.req.param('receipt_id'),user.fac_id).first<any>();
+  if (!receipt||Number(receipt.accepted_quantity_kg)<=0) return c.json({error:'accepted_receipt_not_found'},404);
+  const prior=await c.env.DB.prepare('SELECT id FROM fac_sales WHERE receipt_id=? AND fac_id=?').bind(receipt.id,user.fac_id).first<any>();
+  if (prior) return c.json({sale_id:prior.id,status:'already_routed'},200);
+  const offer=await c.env.DB.prepare('SELECT id,route_type,buyer_name,buyer_reference,price_per_kg,transport_cost,storage_cost,handling_cost FROM fac_sale_offers WHERE id=? AND receipt_id=? AND fac_id=?').bind(offerId,receipt.id,user.fac_id).first<any>();
+  if (!offer) return c.json({error:'offer_not_found_for_receipt'},404);
+  const now=new Date().toISOString(),saleId=id(),quantity=Number(receipt.accepted_quantity_kg),gross=quantity*Number(offer.price_per_kg),costs=Number(offer.transport_cost)+Number(offer.storage_cost)+Number(offer.handling_cost);
+  try {
+    const inserted=await c.env.DB.prepare(`INSERT INTO fac_sales(id,fac_id,receipt_id,offer_id,route_type,buyer_name,buyer_reference,quantity_kg,price_per_kg,expected_gross_proceeds,estimated_costs,selection_authority,selection_reason,selected_by,selected_at)
+      SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE NOT EXISTS(SELECT 1 FROM fac_sales WHERE receipt_id=? AND fac_id=?) RETURNING id`).bind(saleId,user.fac_id,receipt.id,offer.id,offer.route_type,offer.buyer_name,offer.buyer_reference,quantity,offer.price_per_kg,gross,costs,authority,reason,user.id,now,receipt.id,user.fac_id).first<any>();
+    if (!inserted) { const existing=await c.env.DB.prepare('SELECT id FROM fac_sales WHERE receipt_id=? AND fac_id=?').bind(receipt.id,user.fac_id).first<any>(); if (existing) return c.json({sale_id:existing.id,status:'already_routed'},200); return c.json({error:'sale_route_conflict'},409); }
+  } catch { return c.json({error:'lot_already_routed'},409); }
+  await writeAudit(c.env.DB,user,'fac.sale_route_selected','fac_sale',saleId,{fac_id:user.fac_id,receipt_id:receipt.id,offer_id:offer.id,route_type:offer.route_type,buyer_name:offer.buyer_name,quantity_kg:quantity,expected_gross_proceeds:gross,estimated_costs:costs,selection_authority:authority,selection_reason:reason});
+  return c.json({sale_id:saleId,status:'routed',route_type:offer.route_type,quantity_kg:quantity,expected_gross_proceeds:gross,estimated_costs:costs},201);
+});
+
+app.get('/fac/payments', async c => {
+  const user=await sessionUser(c); if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
+  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
+  if (!(await featureEnabled(c.env,'BOA_PAYMENTS_ENABLED'))) return c.json({error:'boa_payments_paused'},503);
+  if (!facSalesRoles.has(String(user.fac_role))) return c.json({summary:[],readiness:[],payments:[],settlements:[],gmp_payment_clocks:[],finance_details_restricted:true});
+  const summary=await c.env.DB.prepare(`SELECT status,COUNT(*) AS payment_count,COALESCE(SUM(amount_minor),0) AS amount_minor FROM fac_payments WHERE fac_id=? GROUP BY status`).bind(user.fac_id).all<any>();
+  const readiness=await c.env.DB.prepare(`SELECT r.id,r.cohort_id,r.pipeline_id,r.account_status,r.account_name_matched,r.phone_confirmed,r.consent_confirmed,r.payment_details_verified,r.account_last_four,r.issue,r.updated_at,p.profile_json,p.consent_status,c.programme_name,c.crop FROM fac_farmer_payment_readiness r JOIN fac_farmer_pipeline p ON p.id=r.pipeline_id AND p.fac_id=r.fac_id JOIN fac_cohorts c ON c.id=r.cohort_id AND c.fac_id=r.fac_id WHERE r.fac_id=? ORDER BY r.updated_at DESC LIMIT 500`).bind(user.fac_id).all<any>();
+  const safeReadiness=(readiness.results??[]).map((row:any)=>{const profile=JSON.parse(row.profile_json||'{}');return {...row,farmer_label:row.consent_status==='confirmed'?profile.name:'Farmer details pending consent'};});
+  const [paymentRows,settlementRows,gmpRows]=await Promise.all([
+    c.env.DB.prepare(`SELECT id,cohort_id,pipeline_id,receipt_id,payment_reference,payment_type,payer,payee,amount_minor,paid_amount_minor,currency,purpose,due_date,submitted_at,paid_at,provider_reference,bank_reference,evidence_reference,status,reconciliation_status,import_source,created_at,updated_at FROM fac_payments WHERE fac_id=? ORDER BY created_at DESC LIMIT 1000`).bind(user.fac_id).all<any>(),
+    c.env.DB.prepare(`SELECT s.id,s.cohort_id,s.pipeline_id,s.receipt_id,s.sale_id,s.gross_proceeds_minor,s.deductions_json,s.total_deductions_minor,s.net_estimate_minor,s.settlement_route,s.created_at,s.updated_at,r.receipt_number FROM fac_settlement_estimates s JOIN fac_warehouse_receipts r ON r.id=s.receipt_id AND r.fac_id=s.fac_id WHERE s.fac_id=? ORDER BY s.updated_at DESC LIMIT 500`).bind(user.fac_id).all<any>(),
+    c.env.DB.prepare(`SELECT r.id AS receipt_id,r.receipt_number,r.received_at,s.expected_gross_proceeds FROM fac_warehouse_receipts r JOIN fac_sales s ON s.receipt_id=r.id AND s.fac_id=r.fac_id AND s.route_type='gmp' WHERE r.fac_id=? ORDER BY r.received_at DESC LIMIT 500`).bind(user.fac_id).all<any>()
+  ]);
+  const now=Date.now();const gmpClocks=(gmpRows.results??[]).map((row:any)=>{const elapsed=Math.max(0,now-Date.parse(row.received_at));return {...row,elapsed_hours:Math.floor(elapsed/3600000),remaining_hours:Math.max(0,Math.ceil((48*3600000-elapsed)/3600000)),over_48_hours:elapsed>48*3600000,responsible_party:'BOA / programme settlement route'};});
+  return c.json({summary:summary.results??[],readiness:safeReadiness,payments:paymentRows.results??[],settlements:(settlementRows.results??[]).map((row:any)=>({...row,deductions:JSON.parse(row.deductions_json||'[]')})),gmp_payment_clocks:gmpClocks,finance_details_restricted:false,adapter:{manual:true,csv_import:true,boa_api:'disabled_pending_official_documentation_and_credentials',outbound_payment_instructions:false}});
+});
+
+app.post('/fac/payment-readiness', async c => {
+  const user=await sessionUser(c); if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
+  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
+  if (!(await featureEnabled(c.env,'BOA_PAYMENTS_ENABLED'))) return c.json({error:'boa_payments_paused'},503);
+  if (!facSalesRoles.has(String(user.fac_role))) return c.json({error:'forbidden'},403);
+  let body:any; try { body=await c.req.json(); } catch { return c.json({error:'invalid_json'},400); }
+  const pipelineId=typeof body?.pipeline_id==='string'?body.pipeline_id:'',accountStatus=['unknown','opened','confirmed'].includes(body?.account_status)?body.account_status:'unknown',nameMatched=body?.account_name_matched===true,phoneConfirmed=body?.phone_confirmed===true,verified=body?.payment_details_verified===true,last4=typeof body?.account_last_four==='string'?body.account_last_four.trim():null,issue=typeof body?.issue==='string'?body.issue.trim().slice(0,400):'';
+  if (!pipelineId||(last4!==null&&!/^\d{4}$/.test(last4))||(verified&&(accountStatus!=='confirmed'||!nameMatched||!phoneConfirmed))) return c.json({error:'invalid_payment_readiness'},400);
+  const pipeline=await c.env.DB.prepare('SELECT id,fac_id,cohort_id,consent_status FROM fac_farmer_pipeline WHERE id=? AND fac_id=?').bind(pipelineId,user.fac_id).first<any>();
+  if (!pipeline) return c.json({error:'pipeline_not_found'},404);
+  if (verified&&pipeline.consent_status!=='confirmed') return c.json({error:'farmer_consent_required'},409);
+  const previous=await c.env.DB.prepare('SELECT account_status,account_name_matched,phone_confirmed,consent_confirmed,payment_details_verified,account_last_four,issue FROM fac_farmer_payment_readiness WHERE fac_id=? AND pipeline_id=?').bind(user.fac_id,pipelineId).first<any>();
+  const readinessId=id();
+  await c.env.DB.prepare(`INSERT INTO fac_farmer_payment_readiness(id,fac_id,cohort_id,pipeline_id,account_status,account_name_matched,phone_confirmed,consent_confirmed,payment_details_verified,account_last_four,issue,updated_by)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(fac_id,pipeline_id) DO UPDATE SET account_status=excluded.account_status,account_name_matched=excluded.account_name_matched,phone_confirmed=excluded.phone_confirmed,consent_confirmed=excluded.consent_confirmed,payment_details_verified=excluded.payment_details_verified,account_last_four=excluded.account_last_four,issue=excluded.issue,updated_by=excluded.updated_by,updated_at=CURRENT_TIMESTAMP`).bind(readinessId,user.fac_id,pipeline.cohort_id,pipelineId,accountStatus,nameMatched?1:0,phoneConfirmed?1:0,pipeline.consent_status==='confirmed'?1:0,verified?1:0,last4,issue||null,user.id).run();
+  await writeAudit(c.env.DB,user,'fac.payment_readiness_updated','fac_farmer_payment_readiness',pipelineId,{fac_id:user.fac_id,pipeline_id:pipelineId,previous,next:{account_status:accountStatus,account_name_matched:nameMatched,phone_confirmed:phoneConfirmed,consent_confirmed:pipeline.consent_status==='confirmed',payment_details_verified:verified,account_last_four:last4,issue:issue||null}});
+  return c.json({pipeline_id:pipelineId,payment_details_verified:verified,account_last_four:last4},previous?200:201);
+});
+
+app.post('/fac/payments', async c => {
+  const user=await sessionUser(c); if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
+  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
+  if (!(await featureEnabled(c.env,'BOA_PAYMENTS_ENABLED'))) return c.json({error:'boa_payments_paused'},503);
+  if (!facSalesRoles.has(String(user.fac_role))) return c.json({error:'forbidden'},403);
+  let body:any; try { body=await c.req.json(); } catch { return c.json({error:'invalid_json'},400); }
+  const reference=typeof body?.payment_reference==='string'?body.payment_reference.trim().slice(0,100):'',type=typeof body?.payment_type==='string'?body.payment_type:'',payer=typeof body?.payer==='string'?body.payer.trim().slice(0,160):'',payee=typeof body?.payee==='string'?body.payee.trim().slice(0,160):'',purpose=typeof body?.purpose==='string'?body.purpose.trim().slice(0,300):'',amount=Number(body?.amount),status=typeof body?.status==='string'?body.status:'expected',key=c.req.header('idempotency-key')?.trim()||'';
+  const paymentTypes=['boa_financing_to_fac','boa_payment_to_supplier','gmp_proceeds','offtaker_proceeds','boa_repayment','farmer_net_payout','fac_service_fee','refund','shortfall_payment','other_deduction'];
+  if (!reference||!paymentTypes.includes(type)||!payer||!payee||!purpose||!Number.isFinite(amount)||amount<=0||amount>1e12||key.length<8||key.length>120) return c.json({error:'invalid_payment_record'},400);
+  if (!['expected','submitted'].includes(status)) return c.json({error:'payment_status_must_be_advanced_with_evidence',message:'Create an expected or submitted payment first. Mark it paid only through the status action with a bank/provider reference or evidence.'},422);
+  const prior=await c.env.DB.prepare('SELECT id,status FROM fac_payments WHERE fac_id=? AND idempotency_key=?').bind(user.fac_id,key).first<any>();
+  if (prior) return c.json({payment_id:prior.id,status:prior.status},200);
+  const pipelineId=typeof body?.pipeline_id==='string'?body.pipeline_id:null,receiptId=typeof body?.receipt_id==='string'?body.receipt_id:null;
+  let cohortId=typeof body?.cohort_id==='string'?body.cohort_id:'';
+  if (receiptId) { const receipt=await c.env.DB.prepare('SELECT cohort_id,pipeline_id FROM fac_warehouse_receipts WHERE id=? AND fac_id=?').bind(receiptId,user.fac_id).first<any>(); if (!receipt) return c.json({error:'receipt_out_of_scope'},404); cohortId=receipt.cohort_id; if (pipelineId&&pipelineId!==receipt.pipeline_id) return c.json({error:'payment_farmer_receipt_mismatch'},409); }
+  else if (pipelineId) { const pipeline=await c.env.DB.prepare('SELECT cohort_id FROM fac_farmer_pipeline WHERE id=? AND fac_id=?').bind(pipelineId,user.fac_id).first<any>(); if (!pipeline) return c.json({error:'pipeline_out_of_scope'},404); if (cohortId&&cohortId!==pipeline.cohort_id) return c.json({error:'payment_cohort_mismatch'},409); cohortId=pipeline.cohort_id; }
+  if (!cohortId||!await c.env.DB.prepare('SELECT id FROM fac_cohorts WHERE id=? AND fac_id=?').bind(cohortId,user.fac_id).first<any>()) return c.json({error:'cohort_out_of_scope'},404);
+  const paymentId=id();
+  try { await c.env.DB.prepare(`INSERT INTO fac_payments(id,fac_id,cohort_id,pipeline_id,receipt_id,payment_reference,payment_type,payer,payee,amount_minor,currency,purpose,due_date,submitted_at,status,reconciliation_status,import_source,idempotency_key,created_by)
+    VALUES(?,?,?,?,?,?,?,?,?,?,'NGN',?,?,?,?, 'unreconciled',NULL,?,?)`).bind(paymentId,user.fac_id,cohortId,pipelineId,receiptId,reference,type,payer,payee,Math.round(amount*100),purpose,typeof body?.due_date==='string'?body.due_date:null,status==='submitted'?new Date().toISOString():null,status,key,user.id).run(); }
+  catch { return c.json({error:'payment_reference_conflict'},409); }
+  await writeAudit(c.env.DB,user,'fac.payment_record_created','fac_payment',paymentId,{fac_id:user.fac_id,cohort_id:cohortId,pipeline_id:pipelineId,receipt_id:receiptId,payment_reference:reference,payment_type:type,amount_minor:Math.round(amount*100),status});
+  return c.json({payment_id:paymentId,status,amount_minor:Math.round(amount*100)},201);
+});
+
+app.post('/fac/payments/import', async c => {
+  const user=await sessionUser(c); if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
+  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
+  if (!(await featureEnabled(c.env,'BOA_PAYMENTS_ENABLED'))) return c.json({error:'boa_payments_paused'},503);
+  if (!facSalesRoles.has(String(user.fac_role))) return c.json({error:'forbidden'},403);
+  let body:any; try { body=await c.req.json(); } catch { return c.json({error:'invalid_json'},400); }
+  if (!Array.isArray(body?.rows)||body.rows.length<1||body.rows.length>100) return c.json({error:'payment_import_rows_required'},400);
+  const paymentTypes=['boa_financing_to_fac','boa_payment_to_supplier','gmp_proceeds','offtaker_proceeds','boa_repayment','farmer_net_payout','fac_service_fee','refund','shortfall_payment','other_deduction'];
+  const statements:any[]=[];
+  for (const row of body.rows) {
+    const reference=typeof row?.payment_reference==='string'?row.payment_reference.trim().slice(0,100):'',type=typeof row?.payment_type==='string'?row.payment_type:'',payer=typeof row?.payer==='string'?row.payer.trim().slice(0,160):'',payee=typeof row?.payee==='string'?row.payee.trim().slice(0,160):'',purpose=typeof row?.purpose==='string'?row.purpose.trim().slice(0,300):'',amount=Number(row?.amount);
+    if (!reference||!paymentTypes.includes(type)||!payer||!payee||!purpose||!Number.isFinite(amount)||amount<=0||amount>1e12) return c.json({error:'invalid_payment_import_row',payment_reference:reference||null},400);
+    const status=['expected','submitted','approved','paid','reconciled','partially_paid','failed','returned','disputed','overdue'].includes(row?.status)?row.status:'expected';
+    const providerRef=typeof row?.provider_reference==='string'?row.provider_reference.trim().slice(0,160)||null:null,bankRef=typeof row?.bank_reference==='string'?row.bank_reference.trim().slice(0,160)||null:null,evidenceRef=typeof row?.evidence_reference==='string'?row.evidence_reference.trim().slice(0,240)||null:null;
+    const amountMinor=Math.round(amount*100),paidAmount=status==='paid'||status==='reconciled'?amountMinor:status==='partially_paid'?Math.round(Number(row?.paid_amount)*100):null;
+    if (['paid','reconciled','partially_paid'].includes(status)&&!providerRef&&!bankRef&&!evidenceRef) return c.json({error:'paid_import_requires_evidence_or_reference',payment_reference:reference},422);
+    if (status==='partially_paid'&&(!Number.isSafeInteger(paidAmount)||Number(paidAmount)<=0||Number(paidAmount)>=amountMinor)) return c.json({error:'partial_paid_import_amount_invalid',payment_reference:reference},422);
+    const reconciliation=status==='reconciled'&&row?.reconciliation_status==='matched'?'matched':'unreconciled';
+    if (status==='reconciled'&&reconciliation!=='matched') return c.json({error:'reconciled_import_requires_match',payment_reference:reference},422);
+    const existing=await c.env.DB.prepare('SELECT id,cohort_id,pipeline_id,receipt_id,payment_type,payer,payee,amount_minor,status FROM fac_payments WHERE fac_id=? AND payment_reference=?').bind(user.fac_id,reference).first<any>();
+    if(existing){
+      if(existing.payment_type!==type||existing.payer!==payer||existing.payee!==payee||Number(existing.amount_minor)!==amountMinor||typeof row?.cohort_id==='string'&&row.cohort_id!==existing.cohort_id||typeof row?.pipeline_id==='string'&&row.pipeline_id!==existing.pipeline_id||typeof row?.receipt_id==='string'&&row.receipt_id!==existing.receipt_id)return c.json({error:'payment_import_mismatch',payment_reference:reference,message:'Amount, payer, payee, cohort, farmer, receipt or payment type does not match the existing record.'},409);
+      if(status==='expected')continue;
+      statements.push(c.env.DB.prepare(`UPDATE fac_payments SET status=?,paid_amount_minor=?,provider_reference=COALESCE(?,provider_reference),bank_reference=COALESCE(?,bank_reference),evidence_reference=COALESCE(?,evidence_reference),paid_at=CASE WHEN ? IN ('paid','reconciled','partially_paid') THEN COALESCE(?,paid_at) ELSE paid_at END,reconciliation_status=?,import_source=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND fac_id=?`).bind(status,paidAmount,providerRef,bankRef,evidenceRef,status,typeof row?.paid_at==='string'?row.paid_at:null,reconciliation,typeof body.source==='string'?body.source.slice(0,80):'CSV import',existing.id,user.fac_id));
+      continue;
+    }
+    if(status==='reconciled')return c.json({error:'payment_to_reconcile_not_found',payment_reference:reference},404);
+    const pipelineId=typeof row?.pipeline_id==='string'?row.pipeline_id:null,receiptId=typeof row?.receipt_id==='string'?row.receipt_id:null;
+    let cohortId=typeof row?.cohort_id==='string'?row.cohort_id:'';
+    if (receiptId) { const receipt=await c.env.DB.prepare('SELECT cohort_id,pipeline_id FROM fac_warehouse_receipts WHERE id=? AND fac_id=?').bind(receiptId,user.fac_id).first<any>(); if (!receipt||pipelineId&&pipelineId!==receipt.pipeline_id) return c.json({error:'payment_import_scope_mismatch',payment_reference:reference},404); cohortId=receipt.cohort_id; }
+    else if (pipelineId) { const pipeline=await c.env.DB.prepare('SELECT cohort_id FROM fac_farmer_pipeline WHERE id=? AND fac_id=?').bind(pipelineId,user.fac_id).first<any>(); if (!pipeline||cohortId&&cohortId!==pipeline.cohort_id) return c.json({error:'payment_import_scope_mismatch',payment_reference:reference},404); cohortId=pipeline.cohort_id; }
+    if (!cohortId||!await c.env.DB.prepare('SELECT id FROM fac_cohorts WHERE id=? AND fac_id=?').bind(cohortId,user.fac_id).first<any>()) return c.json({error:'payment_import_cohort_out_of_scope',payment_reference:reference},404);
+    const idempotency=`csv:${reference}`.slice(0,120);
+    statements.push(c.env.DB.prepare(`INSERT INTO fac_payments(id,fac_id,cohort_id,pipeline_id,receipt_id,payment_reference,payment_type,payer,payee,amount_minor,paid_amount_minor,currency,purpose,due_date,paid_at,provider_reference,bank_reference,evidence_reference,status,reconciliation_status,import_source,idempotency_key,created_by)
+      VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(fac_id,payment_reference) DO NOTHING`).bind(id(),user.fac_id,cohortId,pipelineId,receiptId,reference,type,payer,payee,amountMinor,paidAmount,'NGN',purpose,typeof row?.due_date==='string'?row.due_date:null,typeof row?.paid_at==='string'?row.paid_at:null,providerRef,bankRef,evidenceRef,status,reconciliation,typeof body.source==='string'?body.source.slice(0,80):'CSV import',idempotency,user.id));
+  }
+  await c.env.DB.batch(statements);
+  await writeAudit(c.env.DB,user,'fac.payments_csv_imported','fac_payment_import',id(),{fac_id:user.fac_id,row_count:statements.length,source:typeof body.source==='string'?body.source.slice(0,80):'CSV import'});
+  return c.json({imported_rows:statements.length,status:'processed_idempotently'},201);
+});
+
+app.patch('/fac/payments/:payment_id/status', async c => {
+  const user=await sessionUser(c); if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
+  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
+  if (!(await featureEnabled(c.env,'BOA_PAYMENTS_ENABLED'))) return c.json({error:'boa_payments_paused'},503);
+  if (!facSalesRoles.has(String(user.fac_role))) return c.json({error:'forbidden'},403);
+  let body:any; try { body=await c.req.json(); } catch { return c.json({error:'invalid_json'},400); }
+  const payment=await c.env.DB.prepare('SELECT id,status,amount_minor,paid_amount_minor,provider_reference,bank_reference,evidence_reference,reconciliation_status FROM fac_payments WHERE id=? AND fac_id=?').bind(c.req.param('payment_id'),user.fac_id).first<any>();
+  if (!payment) return c.json({error:'payment_not_found'},404);
+  const status=typeof body?.status==='string'?body.status:'',allowed:Record<string,string[]>={expected:['submitted','failed','overdue','disputed'],submitted:['approved','paid','partially_paid','failed','returned','disputed','overdue'],approved:['paid','partially_paid','failed','returned','disputed'],partially_paid:['paid','failed','returned','disputed'],paid:['reconciled','disputed'],failed:['submitted','disputed'],returned:['submitted','disputed'],disputed:['submitted','approved','paid'],overdue:['submitted','approved','paid','disputed'],reconciled:[]};
+  if (!allowed[payment.status]?.includes(status)) return c.json({error:'invalid_payment_transition'},409);
+  const providerRef=typeof body?.provider_reference==='string'?body.provider_reference.trim().slice(0,160)||null:payment.provider_reference,bankRef=typeof body?.bank_reference==='string'?body.bank_reference.trim().slice(0,160)||null:payment.bank_reference,evidenceRef=typeof body?.evidence_reference==='string'?body.evidence_reference.trim().slice(0,240)||null:payment.evidence_reference;
+  const paidAmount=status==='partially_paid'?Math.round(Number(body?.paid_amount)*100):status==='paid'||status==='reconciled'?Number(payment.amount_minor):status==='disputed'?payment.paid_amount_minor:null;
+  if (status==='partially_paid'&&(!Number.isSafeInteger(paidAmount)||paidAmount<=0||paidAmount>=Number(payment.amount_minor))) return c.json({error:'partial_paid_amount_invalid'},400);
+  if (['paid','partially_paid','reconciled'].includes(status)&&!providerRef&&!bankRef&&!evidenceRef) return c.json({error:'paid_status_requires_evidence_or_reference'},422);
+  const reconciliation=status==='reconciled'?(body?.reconciliation_status==='matched'?'matched':null):payment.reconciliation_status;
+  if (status==='reconciled'&&reconciliation!=='matched') return c.json({error:'reconciliation_match_required'},422);
+  const now=new Date().toISOString();
+  await c.env.DB.prepare(`UPDATE fac_payments SET status=?,paid_amount_minor=?,provider_reference=?,bank_reference=?,evidence_reference=?,paid_at=CASE WHEN ? IN ('paid','reconciled','partially_paid') THEN COALESCE(paid_at,?) ELSE paid_at END,reconciliation_status=?,approved_by=CASE WHEN ?='approved' THEN ? ELSE approved_by END,updated_at=CURRENT_TIMESTAMP WHERE id=? AND fac_id=?`).bind(status,paidAmount,providerRef,bankRef,evidenceRef,status,now,reconciliation||'unreconciled',status,user.id,payment.id,user.fac_id).run();
+  await writeAudit(c.env.DB,user,'fac.payment_status_changed','fac_payment',payment.id,{fac_id:user.fac_id,from:payment.status,to:status,paid_amount_minor:paidAmount,provider_reference:providerRef,bank_reference:bankRef,evidence_reference:evidenceRef,reconciliation_status:reconciliation});
+  return c.json({payment_id:payment.id,status,paid_amount_minor:paidAmount,reconciliation_status:reconciliation||'unreconciled'});
+});
+
+app.post('/fac/receipts/:receipt_id/settlement-estimate', async c => {
+  const user=await sessionUser(c); if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
+  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
+  if (!(await featureEnabled(c.env,'BOA_PAYMENTS_ENABLED'))) return c.json({error:'boa_payments_paused'},503);
+  if (!facSalesRoles.has(String(user.fac_role))) return c.json({error:'forbidden'},403);
+  let body:any; try { body=await c.req.json(); } catch { return c.json({error:'invalid_json'},400); }
+  if (!Array.isArray(body?.deductions)||body.deductions.length>30) return c.json({error:'settlement_deductions_required'},400);
+  const receipt=await c.env.DB.prepare(`SELECT r.id,r.cohort_id,r.pipeline_id,s.id AS sale_id,s.expected_gross_proceeds,c.settlement_route,a.repayment_obligation FROM fac_warehouse_receipts r JOIN fac_sales s ON s.receipt_id=r.id AND s.fac_id=r.fac_id JOIN fac_cohorts c ON c.id=r.cohort_id AND c.fac_id=r.fac_id LEFT JOIN fac_allocations a ON a.pipeline_id=r.pipeline_id AND a.fac_id=r.fac_id AND a.status='approved' WHERE r.id=? AND r.fac_id=?`).bind(c.req.param('receipt_id'),user.fac_id).first<any>();
+  if (!receipt) return c.json({error:'selected_sale_route_required'},409);
+  const names=new Set(['loan_principal','interest_and_approved_fees','insurance','transport','storage','fac_service_fee','other']);const seen=new Set<string>();const deductions:any[]=[];let total=0,loanTotal=0;
+  for (const line of body.deductions) { const type=typeof line?.type==='string'?line.type:'',amount=Number(line?.amount),reason=typeof line?.reason==='string'?line.reason.trim().slice(0,300):'',authority=typeof line?.authority==='string'?line.authority.trim().slice(0,160):'';if(!names.has(type)||seen.has(type)||!Number.isFinite(amount)||amount<0||amount>1e12||(amount>0&&(reason.length<4||authority.length<3)))return c.json({error:'invalid_settlement_deduction',type:type||null},400);seen.add(type);const minor=Math.round(amount*100);total+=minor;if(type==='loan_principal'||type==='interest_and_approved_fees')loanTotal+=minor;deductions.push({type,amount_minor:minor,reason:reason||null,authority:authority||null}); }
+  const gross=Math.round(Number(receipt.expected_gross_proceeds)*100),obligation=Math.round(Number(receipt.repayment_obligation||0)*100);
+  if (total>gross) return c.json({error:'deductions_exceed_gross_proceeds'},422);
+  if (loanTotal>obligation) return c.json({error:'repayment_deduction_exceeds_recorded_obligation'},422);
+  const idValue=id(),net=gross-total,previous=await c.env.DB.prepare('SELECT gross_proceeds_minor,deductions_json,total_deductions_minor,net_estimate_minor FROM fac_settlement_estimates WHERE receipt_id=? AND fac_id=?').bind(receipt.id,user.fac_id).first<any>();
+  await c.env.DB.prepare(`INSERT INTO fac_settlement_estimates(id,fac_id,cohort_id,pipeline_id,receipt_id,sale_id,gross_proceeds_minor,deductions_json,total_deductions_minor,net_estimate_minor,settlement_route,recorded_by)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(receipt_id) DO UPDATE SET gross_proceeds_minor=excluded.gross_proceeds_minor,deductions_json=excluded.deductions_json,total_deductions_minor=excluded.total_deductions_minor,net_estimate_minor=excluded.net_estimate_minor,settlement_route=excluded.settlement_route,recorded_by=excluded.recorded_by,updated_at=CURRENT_TIMESTAMP`).bind(idValue,user.fac_id,receipt.cohort_id,receipt.pipeline_id,receipt.id,receipt.sale_id,gross,JSON.stringify(deductions),total,net,receipt.settlement_route,user.id).run();
+  await writeAudit(c.env.DB,user,'fac.settlement_estimate_recorded','fac_settlement_estimate',receipt.id,{fac_id:user.fac_id,sale_id:receipt.sale_id,previous,next:{gross_proceeds_minor:gross,deductions,total_deductions_minor:total,net_estimate_minor:net,settlement_route:receipt.settlement_route}});
+  return c.json({receipt_id:receipt.id,gross_proceeds_minor:gross,total_deductions_minor:total,net_estimate_minor:net,settlement_route:receipt.settlement_route,estimate_only:true},previous?200:201);
+});
+
+app.get('/fac/performance', async c => {
+  const user=await sessionUser(c); if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
+  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
+  if (!(await featureEnabled(c.env,'PERFORMANCE_REVIEW_ENABLED'))) return c.json({error:'performance_reviews_paused'},503);
+  if (!facPerformanceReadRoles.has(String(user.fac_role))) return c.json({error:'forbidden'},403);
+  const reviews=await c.env.DB.prepare(`SELECT r.id,r.cohort_id,r.subject_type,r.subject_key,r.pipeline_id,r.period_label,r.rating,r.ratings_json,r.what_went_well,r.what_failed,r.evidence_json,r.recommendation,r.reviewer_notes,r.version,r.previous_review_id,r.status,r.reviewed_at,p.profile_json,p.consent_status,c.programme_name,c.crop FROM fac_performance_reviews r JOIN fac_cohorts c ON c.id=r.cohort_id AND c.fac_id=r.fac_id LEFT JOIN fac_farmer_pipeline p ON p.id=r.pipeline_id AND p.fac_id=r.fac_id WHERE r.fac_id=? ORDER BY r.reviewed_at DESC LIMIT 500`).bind(user.fac_id).all<any>();
+  const rows=reviews.results??[],ids=rows.map((row:any)=>row.id),actions:any[]=[];
+  for(let offset=0;offset<ids.length;offset+=80){const chunk=ids.slice(offset,offset+80);const page=await c.env.DB.prepare(`SELECT id,review_id,action,owner_name,due_date,status,outcome,created_at,updated_at FROM fac_review_actions WHERE fac_id=? AND review_id IN (${chunk.map(()=>'?').join(',')}) ORDER BY due_date LIMIT 500`).bind(user.fac_id,...chunk).all<any>();actions.push(...(page.results??[]));}
+  const byReview=new Map<string,any[]>();for(const action of actions){const list=byReview.get(action.review_id)||[];list.push(action);byReview.set(action.review_id,list);}
+  return c.json({reviews:rows.map((row:any)=>{const profile=JSON.parse(row.profile_json||'{}');return {...row,farmer_label:row.consent_status==='confirmed'?profile.name:null,ratings:JSON.parse(row.ratings_json||'[]'),evidence:JSON.parse(row.evidence_json||'[]'),actions:byReview.get(row.id)||[]};})});
+});
+
+app.post('/fac/performance-reviews', async c => {
+  const user=await sessionUser(c); if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
+  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
+  if (!(await featureEnabled(c.env,'PERFORMANCE_REVIEW_ENABLED'))) return c.json({error:'performance_reviews_paused'},503);
+  if (!['fac_admin','operations_manager'].includes(String(user.fac_role))) return c.json({error:'forbidden'},403);
+  let body:any;try{body=await c.req.json();}catch{return c.json({error:'invalid_json'},400);}
+  const type=typeof body?.subject_type==='string'?body.subject_type:'',cohortId=typeof body?.cohort_id==='string'?body.cohort_id:'',pipelineId=typeof body?.pipeline_id==='string'?body.pipeline_id:null,period=typeof body?.period_label==='string'?body.period_label.trim().slice(0,80):'',rating=typeof body?.rating==='string'?body.rating:'',recommendation=typeof body?.recommendation==='string'?body.recommendation:'',notes=typeof body?.reviewer_notes==='string'?body.reviewer_notes.trim().slice(0,1200):'';
+  if (!['farmer','fac'].includes(type)||!cohortId||!period||!rating||notes.length<10) return c.json({error:'review_fields_required'},400);
+  if (type==='farmer'&&!['excellent','good','watch','support_needed'].includes(rating)) return c.json({error:'invalid_farmer_rating'},400);
+  if (type==='fac'&&!['strong','stable','watch','intervention_needed'].includes(rating)) return c.json({error:'invalid_fac_rating'},400);
+  const recommendationNames=['increase_allocation','maintain_allocation','reduce_allocation','pause_pending_correction','escalate_to_boa','support_visit','agronomy_advice','irrigation_help','repayment_plan','correct_record','none'];
+  if (!recommendationNames.includes(recommendation)) return c.json({error:'invalid_recommendation'},400);
+  const cohort=await c.env.DB.prepare('SELECT id,status FROM fac_cohorts WHERE id=? AND fac_id=?').bind(cohortId,user.fac_id).first<any>();
+  if (!cohort||cohort.status==='draft') return c.json({error:'cohort_not_reviewable'},404);
+  let subjectKey=user.fac_id;
+  if(type==='farmer') { if(!pipelineId)return c.json({error:'farmer_review_subject_required'},400);const pipeline=await c.env.DB.prepare('SELECT id,cohort_id FROM fac_farmer_pipeline WHERE id=? AND fac_id=?').bind(pipelineId,user.fac_id).first<any>();if(!pipeline||pipeline.cohort_id!==cohortId)return c.json({error:'farmer_out_of_scope'},404);subjectKey=pipelineId; }
+  const dimensions=Array.isArray(body?.ratings)?body.ratings:[];
+  if(dimensions.length<1||dimensions.length>40||dimensions.some((item:any)=>typeof item?.dimension!=='string'||!item.dimension.trim()||typeof item?.reason!=='string'||item.reason.trim().length<4))return c.json({error:'reasoned_review_dimensions_required'},400);
+  const supportRatings=type==='farmer'?['watch','support_needed'].includes(rating):['watch','intervention_needed'].includes(rating);
+  const supportRecs=['support_visit','agronomy_advice','irrigation_help','repayment_plan','correct_record'];
+  if(supportRatings&&!supportRecs.includes(recommendation))return c.json({error:'support_action_required',message:'A watch or support rating needs a support or correction recommendation. It cannot automatically blacklist the farmer.'},422);
+  const whatWentWell=typeof body?.what_went_well==='string'?body.what_went_well.trim().slice(0,1000):'',whatFailed=typeof body?.what_failed==='string'?body.what_failed.trim().slice(0,1000):'';
+  const evidence=Array.isArray(body?.evidence_references)?body.evidence_references.filter((value:any)=>typeof value==='string').map((value:string)=>value.trim().slice(0,240)).filter(Boolean).slice(0,40):[];
+  const action=body?.corrective_action&&typeof body.corrective_action==='object'?body.corrective_action:null;
+  const actionText=action&&typeof action.action==='string'?action.action.trim().slice(0,500):'',owner=action&&typeof action.owner_name==='string'?action.owner_name.trim().slice(0,120):'',due=action&&typeof action.due_date==='string'?action.due_date:'';
+  if(recommendation!=='none'&&(!actionText||!owner||!/^\d{4}-\d{2}-\d{2}$/.test(due)||!Number.isFinite(Date.parse(`${due}T00:00:00Z`))))return c.json({error:'corrective_action_owner_due_date_required'},400);
+  const current=await c.env.DB.prepare(`SELECT id,version FROM fac_performance_reviews WHERE fac_id=? AND cohort_id=? AND subject_type=? AND subject_key=? AND period_label=? AND status='published' ORDER BY version DESC LIMIT 1`).bind(user.fac_id,cohortId,type,subjectKey,period).first<any>();
+  const reviewId=id(),version=Number(current?.version||0)+1,now=new Date().toISOString();
+  const statements:any[]=[];
+  if(current)statements.push(c.env.DB.prepare("UPDATE fac_performance_reviews SET status='superseded' WHERE id=? AND fac_id=? AND status='published'").bind(current.id,user.fac_id));
+  statements.push(c.env.DB.prepare(`INSERT INTO fac_performance_reviews(id,fac_id,cohort_id,subject_type,subject_key,pipeline_id,period_label,rating,ratings_json,what_went_well,what_failed,evidence_json,recommendation,reviewer_notes,version,previous_review_id,status,reviewed_by,reviewed_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'published',?,?)`).bind(reviewId,user.fac_id,cohortId,type,subjectKey,type==='farmer'?pipelineId:null,period,rating,JSON.stringify(dimensions.slice(0,40).map((item:any)=>({dimension:item.dimension.trim().slice(0,100),reason:item.reason.trim().slice(0,400),rating:typeof item.rating==='string'?item.rating.slice(0,40):null}))),whatWentWell,whatFailed,JSON.stringify(evidence),recommendation,notes,version,current?.id??null,user.id,now));
+  if(recommendation!=='none')statements.push(c.env.DB.prepare(`INSERT INTO fac_review_actions(id,fac_id,review_id,action,owner_name,due_date,created_by) VALUES(?,?,?,?,?,?,?)`).bind(id(),user.fac_id,reviewId,actionText,owner,due,user.id));
+  await c.env.DB.batch(statements);
+  await writeAudit(c.env.DB,user,'fac.performance_review_published','fac_performance_review',reviewId,{fac_id:user.fac_id,cohort_id:cohortId,subject_type:type,subject_key:subjectKey,period_label:period,rating,recommendation,version,previous_review_id:current?.id??null,action:actionText||null,owner:owner||null,due_date:due||null});
+  return c.json({review_id:reviewId,version,status:'published',corrective_action_created:recommendation!=='none'},201);
+});
+
+app.patch('/fac/review-actions/:action_id', async c => {
+  const user=await sessionUser(c);if(!user||user.role!=='fac'||!user.fac_id)return c.json({error:'unauthorized'},401);
+  if(!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED')))return c.json({error:'fac_operations_paused'},503);
+  if(!(await featureEnabled(c.env,'PERFORMANCE_REVIEW_ENABLED')))return c.json({error:'performance_reviews_paused'},503);
+  if(!['fac_admin','operations_manager','field_supervisor'].includes(String(user.fac_role)))return c.json({error:'forbidden'},403);
+  let body:any;try{body=await c.req.json();}catch{return c.json({error:'invalid_json'},400);}
+  const status=typeof body?.status==='string'?body.status:'',outcome=typeof body?.outcome==='string'?body.outcome.trim().slice(0,500):'';
+  if(!['open','in_progress','completed','cancelled'].includes(status)||(status==='completed'&&outcome.length<5))return c.json({error:'invalid_action_update'},400);
+  const action=await c.env.DB.prepare('SELECT id,review_id,status FROM fac_review_actions WHERE id=? AND fac_id=?').bind(c.req.param('action_id'),user.fac_id).first<any>();
+  if(!action)return c.json({error:'action_not_found'},404);
+  await c.env.DB.prepare('UPDATE fac_review_actions SET status=?,outcome=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND fac_id=?').bind(status,outcome||null,action.id,user.fac_id).run();
+  await writeAudit(c.env.DB,user,'fac.review_action_updated','fac_review_action',action.id,{fac_id:user.fac_id,review_id:action.review_id,from:action.status,to:status,outcome:outcome||null});
+  return c.json({action_id:action.id,status});
+});
+
+app.get('/fac/reports/:report', async c => {
+  const user=await sessionUser(c);if(!user||user.role!=='fac'||!user.fac_id)return c.json({error:'unauthorized'},401);
+  if(!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED')))return c.json({error:'fac_operations_paused'},503);
+  const reportPath=c.req.param('report'),report=reportPath.endsWith('.csv')?reportPath.slice(0,-4):'',csv=(rows:any[][])=>rows.map(row=>row.map(value=>{const text=String(value??'');return /[",\r\n]/.test(text)?`"${text.replaceAll('"','""')}"`:text;}).join(',')).join('\r\n');
+  if(report==='payments'&&!(await featureEnabled(c.env,'BOA_PAYMENTS_ENABLED')))return c.json({error:'boa_payments_paused'},503);
+  if(report==='performance'&&!(await featureEnabled(c.env,'PERFORMANCE_REVIEW_ENABLED')))return c.json({error:'performance_reviews_paused'},503);
+  let headers:string[]=[],rows:any[]=[];
+  if(report==='farmer-pipeline'){
+    if(!['fac_admin','operations_manager','field_supervisor'].includes(String(user.fac_role)))return c.json({error:'forbidden'},403);
+    headers=['cohort','crop','farmer_name','phone','community','source','status','verification','consent','proposed_hectares'];
+    const result=await c.env.DB.prepare(`SELECT c.programme_name,c.crop,p.profile_json,p.presentation_source,p.status,p.verification_status,p.consent_status,p.proposed_hectares FROM fac_farmer_pipeline p JOIN fac_cohorts c ON c.id=p.cohort_id AND c.fac_id=p.fac_id WHERE p.fac_id=? ORDER BY c.programme_name,p.created_at`).bind(user.fac_id).all<any>();
+    rows=(result.results??[]).map((row:any)=>{const profile=JSON.parse(row.profile_json||'{}'),share=row.consent_status==='confirmed';return [row.programme_name,row.crop,share?profile.name:'',share?profile.phone:'',profile.community,row.presentation_source,row.status,row.verification_status,row.consent_status,row.proposed_hectares];});
+  }else if(report==='harvest'){
+    if(!facAggregationRoles.has(String(user.fac_role)))return c.json({error:'forbidden'},403);
+    headers=['receipt_number','cohort','crop','farmer','received_at','gross_kg','tare_kg','net_kg','moisture_percent','grade','accepted_kg','rejected_kg','rejection_reason','sale_route','buyer','expected_gross_ngn'];
+    const result=await c.env.DB.prepare(`SELECT r.receipt_number,c.programme_name,c.crop,p.profile_json,p.consent_status,r.received_at,r.gross_weight_kg,r.tare_weight_kg,r.net_weight_kg,r.moisture_percent,r.grade,r.accepted_quantity_kg,r.rejected_quantity_kg,r.rejection_reason,s.route_type,s.buyer_name,s.expected_gross_proceeds FROM fac_warehouse_receipts r JOIN fac_cohorts c ON c.id=r.cohort_id AND c.fac_id=r.fac_id JOIN fac_farmer_pipeline p ON p.id=r.pipeline_id AND p.fac_id=r.fac_id LEFT JOIN fac_sales s ON s.receipt_id=r.id AND s.fac_id=r.fac_id WHERE r.fac_id=? ORDER BY r.received_at`).bind(user.fac_id).all<any>();
+    rows=(result.results??[]).map((row:any)=>[row.receipt_number,row.programme_name,row.crop,row.consent_status==='confirmed'?JSON.parse(row.profile_json||'{}').name:'',row.received_at,row.gross_weight_kg,row.tare_weight_kg,row.net_weight_kg,row.moisture_percent,row.grade,row.accepted_quantity_kg,row.rejected_quantity_kg,row.rejection_reason,row.route_type,row.buyer_name,row.expected_gross_proceeds]);
+  }else if(report==='inventory'){
+    if(!facInventoryRoles.has(String(user.fac_role)))return c.json({error:'forbidden'},403);
+    headers=['item','unit','event','quantity','quantity_delta','destination_type','destination','farmer_pipeline_id','reason','recorded_at'];
+    const result=await c.env.DB.prepare(`SELECT i.item_name,i.unit,e.event_type,e.quantity,e.quantity_delta,e.destination_type,e.destination_ref,e.pipeline_id,e.reason,e.created_at FROM fac_inventory_events e JOIN fac_inventory_items i ON i.id=e.item_id AND i.fac_id=e.fac_id WHERE e.fac_id=? ORDER BY e.created_at`).bind(user.fac_id).all<any>();rows=(result.results??[]).map((row:any)=>Object.values(row));
+  }else if(report==='payments'){
+    if(!facSalesRoles.has(String(user.fac_role)))return c.json({error:'forbidden'},403);
+    headers=['cohort_id','payment_reference','payment_type','payer','payee','amount','paid_amount','purpose','due_date','status','reconciliation_status','provider_reference','bank_reference','evidence_reference','paid_at','receipt_id','pipeline_id'];
+    const result=await c.env.DB.prepare(`SELECT cohort_id,payment_reference,payment_type,payer,payee,amount_minor,paid_amount_minor,purpose,due_date,status,reconciliation_status,provider_reference,bank_reference,evidence_reference,paid_at,receipt_id,pipeline_id FROM fac_payments WHERE fac_id=? ORDER BY created_at`).bind(user.fac_id).all<any>();rows=(result.results??[]).map((row:any)=>[row.cohort_id,row.payment_reference,row.payment_type,row.payer,row.payee,Number(row.amount_minor)/100,row.paid_amount_minor==null?'':Number(row.paid_amount_minor)/100,row.purpose,row.due_date,row.status,row.reconciliation_status,row.provider_reference,row.bank_reference,row.evidence_reference,row.paid_at,row.receipt_id,row.pipeline_id]);
+  }else if(report==='performance'){
+    if(!['fac_admin','operations_manager'].includes(String(user.fac_role)))return c.json({error:'forbidden'},403);
+    headers=['cohort','subject_type','subject_key','period','rating','recommendation','what_went_well','what_failed','reviewer_notes','reviewed_at'];
+    const result=await c.env.DB.prepare(`SELECT c.programme_name,r.subject_type,r.subject_key,r.period_label,r.rating,r.recommendation,r.what_went_well,r.what_failed,r.reviewer_notes,r.reviewed_at FROM fac_performance_reviews r JOIN fac_cohorts c ON c.id=r.cohort_id AND c.fac_id=r.fac_id WHERE r.fac_id=? AND r.status='published' ORDER BY r.reviewed_at`).bind(user.fac_id).all<any>();rows=(result.results??[]).map((row:any)=>Object.values(row));
+  }else if(report==='afan'){
+    if(!['fac_admin','operations_manager','field_supervisor'].includes(String(user.fac_role)))return c.json({error:'forbidden'},403);
+    headers=['chapter','lga','community','farmers_presented','duplicates_flagged','verified','approved','submitted_to_boa','farmers_harvested','repayments_complete','rejected','waitlisted'];
+    const result=await c.env.DB.prepare(`SELECT COALESCE(p.afan_chapter,'Not recorded') AS chapter,COALESCE(json_extract(p.profile_json,'$.lga'),'Not recorded') AS lga,COALESCE(json_extract(p.profile_json,'$.community'),'Not recorded') AS community,COUNT(*) AS farmers_presented,SUM(CASE WHEN json_array_length(p.duplicate_flags_json)>0 THEN 1 ELSE 0 END) AS duplicates_flagged,SUM(CASE WHEN p.verification_status='accepted' THEN 1 ELSE 0 END) AS verified,SUM(CASE WHEN p.status='approved' THEN 1 ELSE 0 END) AS approved,SUM(CASE WHEN p.status='submitted_to_boa' THEN 1 ELSE 0 END) AS submitted_to_boa,SUM(CASE WHEN EXISTS(SELECT 1 FROM fac_warehouse_receipts r WHERE r.fac_id=p.fac_id AND r.pipeline_id=p.id AND r.accepted_quantity_kg>0) THEN 1 ELSE 0 END) AS farmers_harvested,SUM(CASE WHEN EXISTS(SELECT 1 FROM fac_allocations a WHERE a.fac_id=p.fac_id AND a.pipeline_id=p.id AND a.status='approved') AND COALESCE((SELECT SUM(pay.amount_minor) FROM fac_payments pay WHERE pay.fac_id=p.fac_id AND pay.pipeline_id=p.id AND pay.payment_type='boa_repayment' AND pay.status IN ('paid','reconciled')),0)>=COALESCE((SELECT CAST(ROUND(a.repayment_obligation*100) AS INTEGER) FROM fac_allocations a WHERE a.fac_id=p.fac_id AND a.pipeline_id=p.id AND a.status='approved'),9223372036854775807) THEN 1 ELSE 0 END) AS repayments_complete,SUM(CASE WHEN p.status='rejected' THEN 1 ELSE 0 END) AS rejected,SUM(CASE WHEN p.status='waitlisted' THEN 1 ELSE 0 END) AS waitlisted FROM fac_farmer_pipeline p WHERE p.fac_id=? AND p.presentation_source='afan' GROUP BY chapter,lga,community ORDER BY chapter,lga,community`).bind(user.fac_id).all<any>();rows=(result.results??[]).map((row:any)=>Object.values(row));
+  }else return c.json({error:'report_not_found'},404);
+  await writeAudit(c.env.DB,user,'fac.report_exported','fac_report',report,{fac_id:user.fac_id,row_count:rows.length,report});
+  c.header('Content-Type','text/csv; charset=utf-8');c.header('Content-Disposition',`attachment; filename="faaas-${report}.csv"`);c.header('Cache-Control','no-store');
+  return c.text(csv([headers,...rows]));
+});
+
+app.get('/v1/hq/fac-reports/afan', async c => {
+  const user=await sessionUser(c);if(!user||user.role!=='hq')return c.json({error:'unauthorized'},401);
+  if(!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED')))return c.json({error:'fac_operations_paused'},503);
+  const facId=c.req.query('fac_id');
+  const sql=`SELECT p.fac_id,c.id AS cohort_id,c.programme_name,c.crop,COALESCE(p.afan_chapter,'Not recorded') AS chapter,COALESCE(json_extract(p.profile_json,'$.lga'),'Not recorded') AS lga,COALESCE(json_extract(p.profile_json,'$.community'),'Not recorded') AS community,COUNT(*) AS farmers_presented,SUM(CASE WHEN json_array_length(p.duplicate_flags_json)>0 THEN 1 ELSE 0 END) AS duplicates_flagged,SUM(CASE WHEN p.verification_status='accepted' THEN 1 ELSE 0 END) AS verified,SUM(CASE WHEN p.status='approved' THEN 1 ELSE 0 END) AS approved,SUM(CASE WHEN p.status='submitted_to_boa' THEN 1 ELSE 0 END) AS submitted_to_boa,SUM(CASE WHEN EXISTS(SELECT 1 FROM fac_warehouse_receipts r WHERE r.fac_id=p.fac_id AND r.pipeline_id=p.id AND r.accepted_quantity_kg>0) THEN 1 ELSE 0 END) AS farmers_harvested,SUM(CASE WHEN EXISTS(SELECT 1 FROM fac_allocations a WHERE a.fac_id=p.fac_id AND a.pipeline_id=p.id AND a.status='approved') AND COALESCE((SELECT SUM(pay.amount_minor) FROM fac_payments pay WHERE pay.fac_id=p.fac_id AND pay.pipeline_id=p.id AND pay.payment_type='boa_repayment' AND pay.status IN ('paid','reconciled')),0)>=COALESCE((SELECT CAST(ROUND(a.repayment_obligation*100) AS INTEGER) FROM fac_allocations a WHERE a.fac_id=p.fac_id AND a.pipeline_id=p.id AND a.status='approved'),9223372036854775807) THEN 1 ELSE 0 END) AS repayments_complete,SUM(CASE WHEN p.status='rejected' THEN 1 ELSE 0 END) AS rejected,SUM(CASE WHEN p.status='waitlisted' THEN 1 ELSE 0 END) AS waitlisted FROM fac_farmer_pipeline p JOIN fac_cohorts c ON c.id=p.cohort_id AND c.fac_id=p.fac_id WHERE p.presentation_source='afan'${facId?' AND p.fac_id=?':''} GROUP BY p.fac_id,c.id,chapter,lga,community ORDER BY p.fac_id,c.id,chapter,lga,community`;
+  const rows=facId?await c.env.DB.prepare(sql).bind(facId).all<any>():await c.env.DB.prepare(sql).all<any>();
+  return c.json({report:'aggregated_afan_pipeline_only',contains_farmer_level_records:false,rows:rows.results??[]});
+});
+
+app.get('/v1/hq/fac-performance-reviews', async c => {
+  const user=await sessionUser(c);if(!user||user.role!=='hq')return c.json({error:'unauthorized'},401);
+  if(!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))||!(await featureEnabled(c.env,'PERFORMANCE_REVIEW_ENABLED')))return c.json({reviews:[],disabled:true});
+  const facId=c.req.query('fac_id');
+  const query=`SELECT r.id,r.fac_id,o.company_name,r.cohort_id,c.programme_name,c.crop,r.subject_type,r.subject_key,r.pipeline_id,r.period_label,r.rating,r.ratings_json,r.what_went_well,r.what_failed,r.evidence_json,r.recommendation,r.reviewer_notes,r.version,r.previous_review_id,r.status,r.reviewed_by,r.reviewed_at FROM fac_performance_reviews r JOIN fac_organizations o ON o.id=r.fac_id JOIN fac_cohorts c ON c.id=r.cohort_id AND c.fac_id=r.fac_id ${facId?'WHERE r.fac_id=? ':''}ORDER BY r.reviewed_at DESC LIMIT 1000`;
+  const rows=facId?await c.env.DB.prepare(query).bind(facId).all<any>():await c.env.DB.prepare(query).all<any>();
+  return c.json({reviews:(rows.results??[]).map((row:any)=>({...row,ratings:JSON.parse(row.ratings_json||'[]'),evidence:JSON.parse(row.evidence_json||'[]')}))});
 });
 
 app.get('/aggregator/dashboard', async c => {
