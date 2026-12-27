@@ -319,7 +319,63 @@ app.get('/aggregator/dashboard', async c => {
   const aggregator = await c.env.DB.prepare("SELECT id,value_json FROM app_records WHERE collection='aggregators' AND id=?").bind(user.aggregator_id).first<any>();
   if (!aggregator) return c.json({ error: 'aggregator_not_found' }, 404);
   const details = stripAggregatorPrivateFields(JSON.parse(aggregator.value_json));
-  return c.json({ aggregator: { id: aggregator.id, name: details.name ?? null, state: details.state ?? null, lga: details.lga ?? null }, supply_access: 'foundation_only' });
+  const deliveries = await c.env.DB.prepare(`SELECT id,value_json FROM app_records WHERE collection='deliveries'
+    AND json_extract(value_json,'$.aggregatorId')=? ORDER BY created_at DESC LIMIT 500`).bind(aggregator.id).all<any>();
+  const safeDeliveries = (deliveries.results ?? []).flatMap((row: any) => {
+    try {
+      const value = JSON.parse(row.value_json);
+      const quantity = Number(value.quantityKg);
+      if (!Number.isFinite(quantity) || quantity <= 0) return [];
+      return [{ id: row.id, crop: String(value.crop ?? '').slice(0,80), quantity_kg: quantity,
+        delivery_date: String(value.deliveryDate ?? '').slice(0,32), status: String(value.status ?? 'recorded').slice(0,32) }];
+    } catch { return []; }
+  });
+  const deliveryIds = safeDeliveries.map((delivery: any) => delivery.id);
+  const paymentRows: any[] = [];
+  for (let offset = 0; offset < deliveryIds.length; offset += 80) {
+    const chunk = deliveryIds.slice(offset, offset + 80);
+    const page = await c.env.DB.prepare(`SELECT value_json FROM app_records WHERE collection='payments'
+      AND json_extract(value_json,'$.deliveryId') IN (${chunk.map(() => '?').join(',')})
+      AND (json_extract(value_json,'$.aggregatorId')=? OR json_extract(value_json,'$.aggregatorId') IS NULL)
+      LIMIT 500`).bind(...chunk, aggregator.id).all<any>();
+    paymentRows.push(...(page.results ?? []));
+  }
+  const paymentsByDelivery = new Map<string, any>();
+  for (const row of paymentRows) {
+    try { const payment = JSON.parse(row.value_json); if (typeof payment.deliveryId === 'string') paymentsByDelivery.set(payment.deliveryId, payment); } catch {}
+  }
+  const groups = new Map<string, any>();
+  for (const delivery of safeDeliveries) {
+    const key = `${delivery.crop}|${delivery.delivery_date}`;
+    const group = groups.get(key) ?? { crop: delivery.crop || 'Crop not recorded', delivery_date: delivery.delivery_date || null, quantity_kg: 0, delivery_count: 0, paid_count: 0, pending_count: 0, recorded_gross_amount: 0, paid_gross_amount: 0 };
+    const payment = paymentsByDelivery.get(delivery.id);
+    const gross = Number(payment?.grossAmount);
+    group.quantity_kg += delivery.quantity_kg;
+    group.delivery_count += 1;
+    if (payment && Number.isFinite(gross) && gross >= 0) {
+      group.recorded_gross_amount += gross;
+      if (payment.status === 'Paid') { group.paid_count += 1; group.paid_gross_amount += gross; }
+      else group.pending_count += 1;
+    }
+    groups.set(key, group);
+  }
+  const supplyBatches = [...groups.values()].map((group: any) => ({
+    ...group,
+    payment_status: group.paid_count === group.delivery_count && group.delivery_count > 0 ? 'paid' : group.paid_count ? 'partially_paid' : group.pending_count ? 'pending' : 'not_recorded'
+  }));
+  return c.json({
+    aggregator: { id: aggregator.id, name: details.name ?? null, state: details.state ?? null, lga: details.lga ?? null },
+    demand: { crop: typeof details.crop === 'string' ? details.crop : null, target_kg: Number.isFinite(Number(details.demandKg)) ? Number(details.demandKg) : null, indicative_price_per_kg: Number.isFinite(Number(details.pricePerKg)) ? Number(details.pricePerKg) : null },
+    summary: {
+      delivered_kg: safeDeliveries.reduce((total: number, delivery: any) => total + delivery.quantity_kg, 0),
+      delivery_count: safeDeliveries.length,
+      recorded_gross_amount: supplyBatches.reduce((total: number, group: any) => total + group.recorded_gross_amount, 0),
+      paid_gross_amount: supplyBatches.reduce((total: number, group: any) => total + group.paid_gross_amount, 0),
+      pending_payment_count: supplyBatches.reduce((total: number, group: any) => total + group.pending_count, 0)
+    },
+    supply_batches: supplyBatches,
+    supply_access: 'active'
+  });
 });
 
 app.get('/agent/dashboard', async c => {
@@ -959,7 +1015,8 @@ app.post('/v1/agent-applications', async c => {
     idType: text(input.idType, 80), idNumber: text(input.idNumber, 120), guarantorName: text(input.guarantorName, 120), guarantorPhone: text(input.guarantorPhone, 32),
     agreementMethod: text(input.agreementMethod, 24), joinedAt: new Date().toISOString()
   };
-  if (!profile.name || !/^\+?[0-9 ()-]{7,24}$/.test(profile.phone) || !nigerianStates.has(profile.state) || !profile.lga || !profile.village || !profile.idType || !profile.idNumber ||
+  profile.phone = canonicalPhone(profile.phone);
+  if (!profile.name || !profile.phone || !nigerianStates.has(profile.state) || !profile.lga || !profile.village || !profile.idType || !profile.idNumber ||
       !['Yes','No'].includes(profile.livesHere) || !['Yes','No'].includes(profile.hasPhone) || !['Yes','No'].includes(profile.canWalk) || !profile.languages.length ||
       !profile.guarantorName || !profile.guarantorPhone || !['Written','Thumbprint','Verbal'].includes(profile.agreementMethod) || body?.agreement_accepted !== true || !/^\d{4}$/.test(pin)) return c.json({ error: 'invalid_agent_application' }, 400);
   if (!c.env.API_SERVICE_TOKEN) return c.json({ error: 'application_service_not_configured' }, 503);
@@ -1032,6 +1089,51 @@ app.post('/v1/agent-applications/:application_id/review', async c => {
   await c.env.DB.batch(statements);
   await writeAudit(c.env.DB, user, 'application.approved', 'agent_application', application.id, { agent_id: agentId, agent_code: agentCode, starter_tasks: tasks.length, checks: body.checks });
   return c.json({ application_id: application.id, status: 'approved', agent_id: agentId, agent_code: agentCode, starter_tasks: tasks });
+});
+
+app.post('/v1/hq/agents/:agent_id/phone', async c => {
+  const user = await sessionUser(c);
+  if (!user || user.role !== 'hq') return c.json({ error: 'unauthorized' }, 401);
+  let body: any;
+  try { body = await c.req.json(); } catch { return c.json({ error: 'invalid_json' }, 400); }
+  const agentId = c.req.param('agent_id');
+  const phone = typeof body?.phone === 'string' ? canonicalPhone(body.phone) : '';
+  const reason = typeof body?.reason === 'string' ? body.reason.trim() : '';
+  if (!phone) return c.json({ error: 'invalid_phone', message: 'Enter a valid phone number with its country code.' }, 400);
+  if (reason.length < 10 || reason.length > 500) return c.json({ error: 'reason_required', message: 'Add a short reason of 10 to 500 characters for the audit record.' }, 400);
+  const agent = await c.env.DB.prepare('SELECT id,name,phone,profile_json FROM agents WHERE id=?').bind(agentId).first<any>();
+  if (!agent) return c.json({ error: 'agent_not_found' }, 404);
+  const allAgents = await c.env.DB.prepare('SELECT id,phone FROM agents WHERE id<>?').bind(agentId).all<any>();
+  if ((allAgents.results ?? []).some((row: any) => canonicalPhone(String(row.phone ?? '')) === phone)) {
+    return c.json({ error: 'phone_in_use', message: 'That phone number is already assigned to another agent.' }, 409);
+  }
+  let profile: Record<string, unknown>;
+  try {
+    profile = JSON.parse(agent.profile_json || '{}');
+    if (!profile || typeof profile !== 'object' || Array.isArray(profile)) throw new Error('invalid_profile');
+  } catch { return c.json({ error: 'agent_profile_invalid', message: 'The agent profile could not be updated safely.' }, 409); }
+  const previousPhone = canonicalPhone(String(agent.phone ?? '')) || null;
+  const phoneChanged = previousPhone !== phone;
+  const identity = await c.env.DB.prepare("SELECT phone_e164,status FROM whatsapp_identities WHERE agent_id=?").bind(agentId).first<any>();
+  const whatsappUnlinked = Boolean(identity?.status === 'linked' && identity.phone_e164 !== phone);
+  profile.phone = phone;
+  const now = new Date().toISOString();
+  const auditId = id();
+  const auditSummary = {
+    previous_phone: maskPhone(previousPhone),
+    new_phone: maskPhone(phone),
+    reason,
+    whatsapp_unlinked: whatsappUnlinked
+  };
+  const statements = [
+    c.env.DB.prepare('UPDATE agents SET phone=?,profile_json=?,updated_at=? WHERE id=?').bind(phone,JSON.stringify(profile),now,agentId),
+    c.env.DB.prepare('INSERT INTO audit_events(id,actor_id,actor_email,action,entity_type,entity_id,summary_json) VALUES(?,?,?,?,?,?,?)')
+      .bind(auditId,String(user.id ?? 'unknown'),String(user.email ?? 'unknown'),'agent.phone_updated','agent',agentId,JSON.stringify(auditSummary))
+  ];
+  if (phoneChanged) statements.push(c.env.DB.prepare('DELETE FROM whatsapp_link_challenges WHERE agent_id=? AND consumed_at IS NULL').bind(agentId));
+  if (whatsappUnlinked) statements.push(c.env.DB.prepare("UPDATE whatsapp_identities SET status='unlinked',unlinked_at=?,updated_at=CURRENT_TIMESTAMP WHERE agent_id=? AND status='linked'").bind(now,agentId));
+  await c.env.DB.batch(statements);
+  return c.json({ agent_id: agentId, phone, whatsapp_unlinked: whatsappUnlinked });
 });
 
 app.post('/v1/agents/:agent_ref/credentials', async c => {
@@ -1130,6 +1232,36 @@ app.post('/actions', async c => {
   }
   if (action === 'records.create') {
     if (!args?.value || typeof args.value !== 'object' || Array.isArray(args.value)) return c.json({ error: 'invalid_record' }, 400);
+    if (collection === 'agents') {
+      const phone = typeof args.value.phone === 'string' ? canonicalPhone(args.value.phone) : '';
+      if (!phone) return c.json({ error: 'invalid_agent_phone', message: 'Enter the agent phone in international format, for example +2348012345678.' }, 400);
+      args.value = { ...args.value, phone };
+    }
+    if (collection === 'deliveries') {
+      const aggregatorId = typeof args.value.aggregatorId === 'string' ? args.value.aggregatorId.trim() : '';
+      const lotId = typeof args.value.lotId === 'string' ? args.value.lotId.trim() : '';
+      const quantityKg = Number(args.value.quantityKg);
+      if (!aggregatorId || !lotId || !Number.isFinite(quantityKg) || quantityKg <= 0) {
+        return c.json({ error: 'invalid_delivery', message: 'A delivery requires an aggregator, lot, and positive quantity.' }, 400);
+      }
+      const aggregator = await c.env.DB.prepare("SELECT id FROM app_records WHERE collection='aggregators' AND id=?").bind(aggregatorId).first<any>();
+      if (!aggregator) return c.json({ error: 'aggregator_not_found' }, 404);
+      args.value = { ...args.value, aggregatorId: aggregator.id };
+    }
+    if (collection === 'payments') {
+      const deliveryId = typeof args.value.deliveryId === 'string' ? args.value.deliveryId.trim() : '';
+      const grossAmount = Number(args.value.grossAmount);
+      if (!deliveryId || !Number.isFinite(grossAmount) || grossAmount <= 0) {
+        return c.json({ error: 'invalid_payment', message: 'A payment requires a delivery and positive gross amount.' }, 400);
+      }
+      const delivery = await c.env.DB.prepare("SELECT id,value_json FROM app_records WHERE collection='deliveries' AND id=?").bind(deliveryId).first<any>();
+      if (!delivery) return c.json({ error: 'delivery_not_found' }, 404);
+      let deliveryValue: any;
+      try { deliveryValue = JSON.parse(delivery.value_json); } catch { return c.json({ error: 'invalid_delivery_record' }, 409); }
+      const aggregatorId = typeof deliveryValue.aggregatorId === 'string' ? deliveryValue.aggregatorId : '';
+      if (!aggregatorId) return c.json({ error: 'delivery_scope_missing', message: 'The delivery has no aggregator scope.' }, 409);
+      args.value = { ...args.value, aggregatorId };
+    }
     const valueJson = JSON.stringify(args.value), key = typeof args.idempotency_key === 'string' ? args.idempotency_key.slice(0, 200) : null;
     if (['agents','farmers','farmlands'].includes(collection)) {
       const table = collection === 'farmlands' ? 'plots' : collection;

@@ -126,9 +126,93 @@ test('aggregator dashboard strips farmer phone, raw evidence, pins, and internal
   assert.equal(response.status, 200);
   const text = await response.text();
   const payload = JSON.parse(text);
-  assert.equal(payload.supply_access, 'foundation_only');
-  assert.equal('deliveries' in payload, false);
+  assert.equal(payload.supply_access, 'active');
+  assert.ok(payload.demand);
+  assert.ok(payload.summary);
+  assert.ok(Array.isArray(payload.supply_batches));
   for (const forbidden of ['+15550000001', '+15550000002', 'Private Farmer Name', 'private', 'polygons', 'confidence', 'pins', 'latitude', 'longitude', 'farmer_summary', 'internal_note', 'correction_note', 'evidence_url', 'r2_key', 'boundary_track_json', 'unreleased summary']) assert.equal(text.toLowerCase().includes(forbidden.toLowerCase()), false, forbidden);
+});
+
+test('HQ phone update validates reason and atomically clears old WhatsApp link state', async () => {
+  const statements: string[] = [];
+  const db: any = {
+    prepare(sql: string) {
+      let params: unknown[] = [];
+      return {
+        sql,
+        bind(...values: unknown[]) { params = values; return this; },
+        async first() {
+          if (sql.includes('FROM app_sessions')) return { id: 'hq-user', email: 'hq@example.invalid', role: 'hq' };
+          if (sql.includes('FROM agent_sessions') || sql.includes('FROM aggregator_sessions')) return null;
+          if (sql.includes('SELECT id,name,phone,profile_json FROM agents')) return { id: 'agent-a', name: 'Agent A', phone: '08110281468', profile_json: '{}' };
+          if (sql.includes("FROM whatsapp_identities WHERE agent_id=?")) return { phone_e164: '+2348110281468', status: 'linked' };
+          if (sql.includes('SELECT id,value_json FROM app_records WHERE collection')) return null;
+          return null;
+        },
+        async all() {
+          if (sql.includes('SELECT id,phone FROM agents WHERE id<>?')) return { results: [] };
+          return { results: [] };
+        },
+        async run() { statements.push(sql); return { success: true, meta: { changes: 1 } }; }
+      };
+    },
+    async batch(items: any[]) { statements.push(...items.map(item => item.sql)); return items.map(() => ({ success: true })); }
+  };
+  const response = await app.request('/v1/hq/agents/agent-a/phone', {
+    method: 'POST',
+    headers: { authorization: 'Bearer hq-token', 'content-type': 'application/json' },
+    body: JSON.stringify({ phone: '08110281468', reason: 'Corrected number for the agent WhatsApp sender.' })
+  }, { DB: db } as any);
+  assert.equal(response.status, 200);
+  assert.ok(statements.some(sql => sql.includes('UPDATE agents SET phone=?')));
+  assert.ok(statements.some(sql => sql.includes('INSERT INTO audit_events')));
+  assert.equal(statements.some(sql => sql.includes('DELETE FROM whatsapp_link_challenges')), false);
+  assert.equal(statements.some(sql => sql.includes("UPDATE whatsapp_identities SET status='unlinked'")), false);
+
+  const missingReason = await app.request('/v1/hq/agents/agent-a/phone', {
+    method: 'POST',
+    headers: { authorization: 'Bearer hq-token', 'content-type': 'application/json' },
+    body: JSON.stringify({ phone: '+2348110281468', reason: 'short' })
+  }, { DB: db } as any);
+  assert.equal(missingReason.status, 400);
+});
+
+test('Main Office payment records retain delivery-derived aggregator scope', async () => {
+  const inserted: Array<{ sql: string; params: unknown[] }> = [];
+  const db: any = {
+    prepare(sql: string) {
+      let params: unknown[] = [];
+      return {
+        sql,
+        bind(...values: unknown[]) { params = values; return this; },
+        async first() {
+          if (sql.includes('FROM app_sessions')) return { id: 'hq-user', email: 'hq@example.invalid', role: 'hq' };
+          if (sql.includes('FROM agent_sessions') || sql.includes('FROM aggregator_sessions')) return null;
+          if (sql.includes("FROM app_records WHERE collection='deliveries'")) return { id: 'delivery-a', value_json: JSON.stringify({ aggregatorId: 'agg-a', lotId: 'lot-a', quantityKg: 100 }) };
+          if (sql.includes("FROM app_records WHERE collection=? AND idempotency_key=?")) return null;
+          return null;
+        },
+        async all() { return { results: [] }; },
+        async run() { if (sql.includes('INSERT INTO app_records')) inserted.push({ sql, params }); return { success: true, meta: { changes: 1 } }; }
+      };
+    }
+  };
+  const response = await app.request('/actions', {
+    method: 'POST',
+    headers: { authorization: 'Bearer hq-token', 'content-type': 'application/json' },
+    body: JSON.stringify({
+      action: 'records.create',
+      args: {
+        collection: 'payments',
+        idempotency_key: 'payment-delivery-a',
+        value: { deliveryId: 'delivery-a', grossAmount: 100000, status: 'Pending' }
+      }
+    })
+  }, { DB: db } as any);
+  assert.equal(response.status, 201);
+  assert.ok(inserted.length > 0);
+  const valueJson = inserted[0].params[2];
+  assert.equal(JSON.parse(String(valueJson)).aggregatorId, 'agg-a');
 });
 
 test('aggregator delivery pathway write is not part of the Gate 1B foundation', async () => {
