@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { consumeInboundWhatsApp, queueConsumerFor, sendWhatsAppText } from './index.ts';
 
 type Message={wa_message_id:string;phone_e164:string;payload_json:string;status:string;received_at:string;agent_id?:string|null};
-function whatsappEnv(options:{session?:any;messages?:Message[]}={}) {
+function whatsappEnv(options:{session?:any;messages?:Message[];tasks?:any[];farmers?:any[];corrections?:any[];farmer?:any;plot?:any}={}) {
   const session={id:'session-a',agent_id:'agent-a',identity_id:'identity-a',state:'collecting_location',task_ref:'task-a',farmer_id:'farmer-a',plot_id:'plot-a',visit_id:'visit-a',package_id:'pkg-a',context_json:'{}',expires_at:new Date(Date.now()+3600000).toISOString(),...(options.session||{})};
   const messages=new Map((options.messages||[]).map(message=>[message.wa_message_id,{...message}]));
   const pins:any[]=[]; const files:any[]=[]; const writes:any[]=[]; const notes:any[]=[]; const sent:string[]=[]; const objects=new Map<string,Uint8Array>();
@@ -12,10 +12,14 @@ function whatsappEnv(options:{session?:any;messages?:Message[]}={}) {
     if(sql.includes('SELECT * FROM whatsapp_messages WHERE wa_message_id=?'))return messages.get(String(params[0]))??null;
     if(sql.includes('FROM whatsapp_identities w JOIN agents'))return {id:'identity-a',agent_id:'agent-a',status:'linked',name:'Agent One',unique_agent_id:'AG-1',profile_json:'{}',active:1};
     if(sql.includes('SELECT * FROM whatsapp_sessions WHERE identity_id=?'))return session;
+    if(sql.includes("SELECT value_json FROM app_records WHERE collection='tasks' AND id=?"))return options.tasks?.find(task=>task.id===params[0])??null;
+    if(sql.includes('FROM farmers WHERE id=? AND agent_id=?'))return options.farmer??options.farmers?.find(farmer=>farmer.id===params[0])??null;
+    if(sql.includes('FROM plots WHERE id=? AND farmer_id=? AND agent_id=?'))return options.plot??null;
     if(sql.includes('SELECT COUNT(*) AS count FROM visit_location_pins WHERE visit_id=?'))return {count:pins.filter(pin=>pin.visit_id===params[0]).length};
     if(sql.includes('SELECT COUNT(*) AS count FROM visit_location_pins WHERE package_id=?'))return {count:pins.filter(pin=>pin.package_id===params[0]).length};
     if(sql.includes('SELECT id FROM visit_location_pins WHERE id=? AND package_id=?'))return pins.find(pin=>pin.id===params[0]&&pin.package_id===params[1])??null;
     if(sql.includes('SELECT id FROM evidence_files WHERE package_id=? AND sha256=?'))return files.find(file=>file.package_id===params[0]&&file.sha256===params[1])??null;
+    if(sql.includes("FROM evidence_packages WHERE id=? AND agent_id=? AND status='sent_back'"))return options.corrections?.find(item=>item.id===params[0])??null;
     if(sql.includes('FROM evidence_packages WHERE id=?'))return {id:'pkg-a',note:notes.join('\n'),note_skipped:0,polygon_status:'not_measured',location_exception_reason:null,submission_exception:null,boundary_track_json:null,status:'draft'};
     return null;
   },async run(){writes.push({sql,params});
@@ -28,7 +32,7 @@ function whatsappEnv(options:{session?:any;messages?:Message[]}={}) {
     if(sql.startsWith('INSERT INTO evidence_files'))files.push({id:params[0],package_id:params[1],sha256:params[8],category:params[6],wa_message_id:params[13]});
     if(sql.includes("UPDATE evidence_packages SET note=CASE"))notes.push(String(params[0]));
     return {success:true,meta:{changes:1}};
-  },async all(){if(sql.includes('SELECT id FROM visit_location_pins WHERE package_id=? ORDER BY'))return {results:pins.filter(pin=>pin.package_id===params[0]).slice().reverse()};if(sql.includes('SELECT category,COUNT(*) AS count FROM evidence_files'))return {results:files.map(file=>file.category).filter((category,index,array)=>array.indexOf(category)===index).map(category=>({category,count:files.filter(file=>file.category===category).length}))};return {results:[]};}};},
+  },async all(){if(sql.includes("SELECT id,value_json FROM app_records WHERE collection='tasks'"))return {results:options.tasks??[]};if(sql.includes('SELECT id,name,community,profile_json FROM farmers WHERE agent_id=?'))return {results:options.farmers??[]};if(sql.includes("FROM evidence_packages WHERE agent_id=? AND status='sent_back'"))return {results:options.corrections??[]};if(sql.includes('SELECT id FROM visit_location_pins WHERE package_id=? ORDER BY'))return {results:pins.filter(pin=>pin.package_id===params[0]).slice().reverse()};if(sql.includes('SELECT category,COUNT(*) AS count FROM evidence_files'))return {results:files.map(file=>file.category).filter((category,index,array)=>array.indexOf(category)===index).map(category=>({category,count:files.filter(file=>file.category===category).length}))};return {results:[]};}};},
     async batch(items:any[]){return Promise.all(items.map(item=>item.run()));}
   };
   const image=Uint8Array.from([0xff,0xd8,0xff,0x01,0x02]);
@@ -46,6 +50,98 @@ function whatsappEnv(options:{session?:any;messages?:Message[]}={}) {
 }
 const text=(body:string)=>({type:'text',text:{body}});
 const location=(longitude:number,latitude:number)=>({type:'location',location:{longitude,latitude}});
+const idleSession={state:'idle',task_ref:null,farmer_id:null,plot_id:null,visit_id:null,package_id:null,context_json:'{}'};
+
+test('all six idle menu numbers respond without clearing the session',async()=>{
+  const f=whatsappEnv({session:idleSession});
+  try{
+    for(const number of ['1','2','3','4','5','6']){
+      f.add(`menu-${number}`,text(number));
+      await consumeInboundWhatsApp(`menu-${number}`,f.env);
+      assert.equal(f.session.state,'idle');
+      assert.equal(f.session.visit_id,null);
+    }
+    assert.ok(f.sent[0].includes('No assigned task'));
+    assert.ok(f.sent[1].includes('No farmers'));
+    assert.ok(f.sent[2].includes('No assigned task'));
+    assert.ok(f.sent[3].includes('There are no correction packages'));
+    assert.ok(f.sent[4].includes('first start a farm visit'));
+    assert.ok(f.sent[5].includes('Help:'));
+  }finally{f.restore();}
+});
+
+test('task list is read-only, Start visit opens selection, and task numbers select tasks',async()=>{
+  const task={id:'task-row',value_json:JSON.stringify({agentId:'AG-1',farmer_id:'farmer-a',plot_id:'plot-a',title:'Rice inspection'})};
+  const f=whatsappEnv({session:idleSession,tasks:[task],farmer:{id:'farmer-a',name:'Farmer One',community:'Community A',profile_json:'{"farmer_code":"F-1"}'},plot:{id:'plot-a',declared_crop:'Rice',community:'Community A'}});
+  try{
+    f.add('tasks',text('1'));await consumeInboundWhatsApp('tasks',f.env);
+    assert.equal(f.session.state,'idle');
+    assert.ok(f.sent.at(-1)?.includes('My tasks today'));
+    f.add('start',text('3'));await consumeInboundWhatsApp('start',f.env);
+    assert.equal(f.session.state,'choosing_task');
+    assert.ok(f.sent.at(-1)?.includes('Choose a task to start'));
+    f.add('choose',text('1'));await consumeInboundWhatsApp('choose',f.env);
+    assert.equal(f.session.state,'confirming_farmer_plot');
+    assert.ok(f.sent.at(-1)?.includes('You selected:'));
+  }finally{f.restore();}
+});
+
+test('HELP preserves task selection; MENU backs out of task selection',async()=>{
+  const f=whatsappEnv({session:{...idleSession,state:'choosing_task',context_json:'{"task_refs":["task-a"]}'}});
+  try{
+    f.add('help',text('HELP'));await consumeInboundWhatsApp('help',f.env);
+    assert.equal(f.session.state,'choosing_task');
+    assert.equal(JSON.parse(f.session.context_json).task_refs[0],'task-a');
+    f.add('menu',text('MENU'));await consumeInboundWhatsApp('menu',f.env);
+    assert.equal(f.session.state,'idle');
+    assert.deepEqual(JSON.parse(f.session.context_json),{});
+    assert.ok(f.sent.at(-1)?.includes('FAaaS Agent Menu'));
+  }finally{f.restore();}
+});
+
+test('CANCEL requires confirmation and cannot clear an open visit',async()=>{
+  const selecting=whatsappEnv({session:{...idleSession,state:'choosing_task',context_json:'{"task_refs":["task-a"]}'}});
+  try{
+    selecting.add('cancel',text('CANCEL'));await consumeInboundWhatsApp('cancel',selecting.env);
+    assert.equal(selecting.session.state,'choosing_task');
+    assert.equal(JSON.parse(selecting.session.context_json).cancel_pending,true);
+    assert.ok(selecting.sent.at(-1)?.includes('CONFIRM CANCEL'));
+    selecting.add('confirm',text('CONFIRM CANCEL'));await consumeInboundWhatsApp('confirm',selecting.env);
+    assert.equal(selecting.session.state,'idle');
+    assert.equal(selecting.session.visit_id,null);
+    assert.deepEqual(JSON.parse(selecting.session.context_json),{});
+    assert.ok(selecting.sent.at(-1)?.includes('Saved evidence'));
+  }finally{selecting.restore();}
+
+  const visit=whatsappEnv();
+  try{
+    visit.add('visit-cancel',text('CANCEL'));await consumeInboundWhatsApp('visit-cancel',visit.env);
+    assert.equal(visit.session.visit_id,'visit-a');
+    assert.equal(visit.session.state,'collecting_location');
+    assert.ok(visit.sent.at(-1)?.includes('open farm visit is preserved'));
+  }finally{visit.restore();}
+});
+
+test('active-visit menu and Help are contextual and preserve the visit',async()=>{
+  const f=whatsappEnv();
+  try{
+    f.add('visit-menu',text('MENU'));await consumeInboundWhatsApp('visit-menu',f.env);
+    assert.ok(f.sent.at(-1)?.includes('open farm visit'));
+    assert.equal(f.session.visit_id,'visit-a');
+    f.add('visit-help',text('6'));await consumeInboundWhatsApp('visit-help',f.env);
+    assert.ok(f.sent.at(-1)?.includes('Visit help:'));
+    assert.equal(f.session.visit_id,'visit-a');
+    assert.equal(f.session.state,'collecting_location');
+    for(const [number,expected] of [['1','Continue your open visit'],['2','Send a photo now'],['3','Share a WhatsApp location pin'],['4','Send a short text now']] as const){
+      f.add(`visit-${number}`,text(number));await consumeInboundWhatsApp(`visit-${number}`,f.env);
+      assert.ok(f.sent.at(-1)?.includes(expected));
+      assert.equal(f.session.visit_id,'visit-a');
+    }
+    f.add('visit-review',text('5'));await consumeInboundWhatsApp('visit-review',f.env);
+    assert.equal(f.session.state,'reviewing_submission');
+    assert.ok(f.sent.at(-1)?.includes('Check before sending'));
+  }finally{f.restore();}
+});
 
 test('queue dispatch recognizes staging and legacy queue names',()=>{
   assert.equal(queueConsumerFor('greenscape-analysis'),'analysis');
