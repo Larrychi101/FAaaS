@@ -19,6 +19,7 @@
     "ZOHO_FIELD_MAP_JSON": "{}",
     "WHATSAPP_TEMPLATE_NAME": "plot_analysis_complete"
   },
+  "ai": { "binding": "AI" },
   "d1_databases": [{
     "binding": "DB",
     "database_name": "faaas-review-staging",
