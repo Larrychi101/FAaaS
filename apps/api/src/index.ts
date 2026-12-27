@@ -340,8 +340,6 @@ app.post('/v1/aggregators/:aggregator_id/credentials', async c => {
 });
 
 const facRoleNames = new Set(['fac_admin','operations_manager','field_supervisor','storekeeper','aggregation_officer','finance_officer','viewer']);
-const facInventoryRoles = new Set(['fac_admin','operations_manager','storekeeper']);
-const facFieldRoles = new Set(['fac_admin','operations_manager','field_supervisor']);
 const facOrgStatuses = new Set(['draft','submitted','under_review','approved','suspended','rejected']);
 const facPipelineStatuses = new Set(['presented','screening','verified','submitted_to_boa','approved','rejected','waitlisted','withdrawn']);
 const safeStringList = (value: unknown, maxItems = 30, maxLength = 160) => Array.isArray(value)
@@ -359,20 +357,18 @@ app.post('/v1/fac-applications', async c => {
   const coverage = safeStringList(body?.coverage,100,180);
   const warehouses = safeStringList(body?.warehouse_points,30,180);
   const fieldTeam = Array.isArray(body?.field_team) ? body.field_team.filter((item:any) => item && typeof item === 'object').slice(0,100).map((item:any) => ({ name:typeof item.name==='string'?item.name.trim().slice(0,120):'', role:typeof item.role==='string'?item.role.trim().slice(0,80):'', agent_id:typeof item.agent_id==='string'?item.agent_id.trim().slice(0,80):null })) : [];
-  const authorizedUsers = Array.isArray(body?.authorized_users) ? body.authorized_users.filter((item:any) => item && typeof item === 'object').slice(0,20).map((item:any) => ({ name:typeof item.name==='string'?item.name.trim().slice(0,120):'', email:typeof item.email==='string'?item.email.trim().toLowerCase().slice(0,254):'', role:facRoleNames.has(String(item.role))?String(item.role):'viewer' })).filter((item:any)=>item.name&&/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(item.email)) : [];
   const logistics = body?.logistics_capacity && typeof body.logistics_capacity==='object' && !Array.isArray(body.logistics_capacity) ? body.logistics_capacity : {};
   const bankInput = body?.bank_readiness && typeof body.bank_readiness==='object' && !Array.isArray(body.bank_readiness) ? body.bank_readiness : {};
   const bankReadiness = { account_ready:bankInput.account_ready===true, account_name_match:['matched','pending','issue','not_checked'].includes(bankInput.account_name_match)?bankInput.account_name_match:'not_checked', last_four:typeof bankInput.last_four==='string'&&/^\d{4}$/.test(bankInput.last_four)?bankInput.last_four:null };
   const docs = safeStringList(body?.supporting_documents,30,80).filter((item:string) => ['company_registration','director_id','warehouse','logistics','bank_readiness','boa_accreditation','other'].includes(item));
-  const reportedBoa = ['pending','recognized','not_recognized','expired'].includes(body?.boa_accreditation_status) ? body.boa_accreditation_status : 'not_provided';
   if (!companyName || !legalName || !registrationNumber || !coverage.length) return c.json({ error:'invalid_fac_application',message:'Company name, legal name, registration number, and at least one coverage area are required.' },400);
   const ip = c.req.header('cf-connecting-ip') ?? 'unknown';
   const limiterKey = await sha256(`fac-application:${ip}`);
   const limit = await c.env.DB.prepare(`INSERT INTO agent_application_rate_limits(key,count,window_started_at) VALUES(?,1,?) ON CONFLICT(key) DO UPDATE SET count=CASE WHEN datetime(window_started_at,'+1 hour')<=datetime('now') THEN 1 ELSE count+1 END,window_started_at=CASE WHEN datetime(window_started_at,'+1 hour')<=datetime('now') THEN excluded.window_started_at ELSE window_started_at END RETURNING count`).bind(limiterKey,new Date().toISOString()).first<any>();
   if (Number(limit?.count ?? 0)>5) return c.json({ error:'too_many_requests',message:'Too many applications from this connection. Try again later.' },429);
   const organizationId = id(), now = new Date().toISOString();
-  await c.env.DB.prepare(`INSERT INTO fac_organizations(id,company_name,legal_name,registration_number,directors_json,coverage_json,warehouse_points_json,logistics_capacity_json,field_team_json,authorized_users_json,bank_readiness_json,supporting_documents_json,reported_boa_accreditation_status,status,created_at,updated_at)
-    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,'submitted',?,?)`).bind(organizationId,companyName,legalName,registrationNumber,JSON.stringify(directors),JSON.stringify(coverage),JSON.stringify(warehouses),JSON.stringify(logistics),JSON.stringify(fieldTeam),JSON.stringify(authorizedUsers),JSON.stringify(bankReadiness),JSON.stringify(docs),reportedBoa,now,now).run();
+  await c.env.DB.prepare(`INSERT INTO fac_organizations(id,company_name,legal_name,registration_number,directors_json,coverage_json,warehouse_points_json,logistics_capacity_json,field_team_json,bank_readiness_json,supporting_documents_json,status,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,'submitted',?,?)`).bind(organizationId,companyName,legalName,registrationNumber,JSON.stringify(directors),JSON.stringify(coverage),JSON.stringify(warehouses),JSON.stringify(logistics),JSON.stringify(fieldTeam),JSON.stringify(bankReadiness),JSON.stringify(docs),now,now).run();
   await writeAudit(c.env.DB,{id:'public-fac-application',email:'public-application'},'fac.application_submitted','fac_organization',organizationId,{ status:'submitted' });
   return c.json({ application_id:organizationId,status:'submitted',message:'Application received for Main Office review.' },201);
 });
@@ -380,24 +376,8 @@ app.post('/v1/fac-applications', async c => {
 app.get('/v1/hq/fac-organizations', async c => {
   const user = await sessionUser(c);
   if (!user || user.role!=='hq') return c.json({ error:'unauthorized' },401);
-  const rows = await c.env.DB.prepare(`SELECT id,company_name,legal_name,registration_number,directors_json,coverage_json,warehouse_points_json,logistics_capacity_json,field_team_json,authorized_users_json,bank_readiness_json,supporting_documents_json,boa_accreditation_status,reported_boa_accreditation_status,boa_accreditation_reference,boa_accreditation_review_reason,status,review_reason,created_at,updated_at,reviewed_by,reviewed_at FROM fac_organizations ORDER BY updated_at DESC LIMIT 500`).all<any>();
-  return c.json({ organizations:(rows.results ?? []).map((row:any)=>({ ...row,directors:JSON.parse(row.directors_json||'[]'),coverage:JSON.parse(row.coverage_json||'[]'),warehouse_points:JSON.parse(row.warehouse_points_json||'[]'),logistics_capacity:JSON.parse(row.logistics_capacity_json||'{}'),field_team:JSON.parse(row.field_team_json||'[]'),authorized_users:JSON.parse(row.authorized_users_json||'[]'),bank_readiness:JSON.parse(row.bank_readiness_json||'{}'),supporting_documents:JSON.parse(row.supporting_documents_json||'[]') })) });
-});
-
-app.patch('/v1/hq/fac-organizations/:fac_id/accreditation', async c => {
-  const user=await sessionUser(c); if (!user||user.role!=='hq') return c.json({error:'unauthorized'},401);
-  let body:any; try { body=await c.req.json(); } catch { return c.json({error:'invalid_json'},400); }
-  const status=typeof body?.status==='string'?body.status:'';
-  const reference=typeof body?.reference==='string'?body.reference.trim().slice(0,160):'';
-  const reason=typeof body?.reason==='string'?body.reason.trim().slice(0,500):'';
-  if (!['not_recorded','pending','recognized','not_recognized','expired'].includes(status)) return c.json({error:'invalid_accreditation_status'},400);
-  if (status==='recognized'&&!reference) return c.json({error:'accreditation_reference_required',message:'Record the external evidence or reference before marking accreditation recognized.'},422);
-  if (['not_recognized','expired'].includes(status)&&reason.length<10) return c.json({error:'reason_required'},400);
-  const org=await c.env.DB.prepare('SELECT id,boa_accreditation_status FROM fac_organizations WHERE id=?').bind(c.req.param('fac_id')).first<any>();
-  if (!org) return c.json({error:'fac_not_found'},404);
-  await c.env.DB.prepare('UPDATE fac_organizations SET boa_accreditation_status=?,boa_accreditation_reference=?,boa_accreditation_review_reason=?,updated_at=CURRENT_TIMESTAMP WHERE id=?').bind(status,reference||null,reason||null,org.id).run();
-  await writeAudit(c.env.DB,user,'fac.boa_accreditation_recorded','fac_organization',org.id,{from:org.boa_accreditation_status,to:status,reference:reference||null,reason:reason||null});
-  return c.json({fac_id:org.id,boa_accreditation_status:status});
+  const rows = await c.env.DB.prepare(`SELECT id,company_name,legal_name,registration_number,directors_json,coverage_json,warehouse_points_json,logistics_capacity_json,field_team_json,bank_readiness_json,supporting_documents_json,boa_accreditation_status,status,review_reason,created_at,updated_at,reviewed_by,reviewed_at FROM fac_organizations ORDER BY updated_at DESC LIMIT 500`).all<any>();
+  return c.json({ organizations:(rows.results ?? []).map((row:any)=>({ ...row,directors:JSON.parse(row.directors_json||'[]'),coverage:JSON.parse(row.coverage_json||'[]'),warehouse_points:JSON.parse(row.warehouse_points_json||'[]'),logistics_capacity:JSON.parse(row.logistics_capacity_json||'{}'),field_team:JSON.parse(row.field_team_json||'[]'),bank_readiness:JSON.parse(row.bank_readiness_json||'{}'),supporting_documents:JSON.parse(row.supporting_documents_json||'[]') })) });
 });
 
 app.patch('/v1/hq/fac-organizations/:fac_id/status', async c => {
@@ -456,8 +436,8 @@ app.get('/v1/hq/fac-pipeline', async c => {
   const user=await sessionUser(c); if (!user||user.role!=='hq') return c.json({error:'unauthorized'},401);
   const facId=c.req.query('fac_id');
   const rows=facId
-    ? await c.env.DB.prepare('SELECT p.id,p.fac_id,p.cohort_id,p.farmer_id,p.profile_json,p.presentation_source,p.afan_chapter,p.presenting_officer,p.agent_id,p.proposed_hectares,p.agreement_status,p.consent_status,p.status,p.verification_status,p.duplicate_flags_json,p.boa_decision_reference,p.review_reason,p.created_at,c.programme_name,c.crop,a.id AS allocation_id FROM fac_farmer_pipeline p JOIN fac_cohorts c ON c.id=p.cohort_id LEFT JOIN fac_allocations a ON a.pipeline_id=p.id WHERE p.fac_id=? ORDER BY p.updated_at DESC LIMIT 500').bind(facId).all<any>()
-    : await c.env.DB.prepare('SELECT p.id,p.fac_id,p.cohort_id,p.farmer_id,p.profile_json,p.presentation_source,p.afan_chapter,p.presenting_officer,p.agent_id,p.proposed_hectares,p.agreement_status,p.consent_status,p.status,p.verification_status,p.duplicate_flags_json,p.boa_decision_reference,p.review_reason,p.created_at,c.programme_name,c.crop,a.id AS allocation_id FROM fac_farmer_pipeline p JOIN fac_cohorts c ON c.id=p.cohort_id LEFT JOIN fac_allocations a ON a.pipeline_id=p.id ORDER BY p.updated_at DESC LIMIT 500').all<any>();
+    ? await c.env.DB.prepare('SELECT p.id,p.fac_id,p.cohort_id,p.farmer_id,p.profile_json,p.presentation_source,p.afan_chapter,p.presenting_officer,p.agent_id,p.proposed_hectares,p.agreement_status,p.consent_status,p.status,p.verification_status,p.duplicate_flags_json,p.boa_decision_reference,p.review_reason,p.created_at,c.programme_name,c.crop FROM fac_farmer_pipeline p JOIN fac_cohorts c ON c.id=p.cohort_id WHERE p.fac_id=? ORDER BY p.updated_at DESC LIMIT 500').bind(facId).all<any>()
+    : await c.env.DB.prepare('SELECT p.id,p.fac_id,p.cohort_id,p.farmer_id,p.profile_json,p.presentation_source,p.afan_chapter,p.presenting_officer,p.agent_id,p.proposed_hectares,p.agreement_status,p.consent_status,p.status,p.verification_status,p.duplicate_flags_json,p.boa_decision_reference,p.review_reason,p.created_at,c.programme_name,c.crop FROM fac_farmer_pipeline p JOIN fac_cohorts c ON c.id=p.cohort_id ORDER BY p.updated_at DESC LIMIT 500').all<any>();
   return c.json({pipeline:(rows.results??[]).map((row:any)=>({...row,profile:JSON.parse(row.profile_json||'{}'),duplicate_flags:JSON.parse(row.duplicate_flags_json||'[]')}))});
 });
 
@@ -511,21 +491,21 @@ app.get('/fac/dashboard', async c => {
   const user=await sessionUser(c);
   if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
   if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused',message:'FAC operations access is paused by Main Office.'},503);
-  const org=await c.env.DB.prepare("SELECT id,company_name,legal_name,status,boa_accreditation_status,reported_boa_accreditation_status,coverage_json FROM fac_organizations WHERE id=? AND status='approved'").bind(user.fac_id).first<any>();
+  const org=await c.env.DB.prepare("SELECT id,company_name,legal_name,status,boa_accreditation_status,coverage_json FROM fac_organizations WHERE id=? AND status='approved'").bind(user.fac_id).first<any>();
   if (!org) return c.json({error:'fac_not_approved'},403);
   const [cohortRows,pipelineRows,allocationRows]=await Promise.all([
-    c.env.DB.prepare('SELECT id,programme_name,season,crop,communities_json,farmer_target,hectare_target,input_package_json,interest_rate,approved_fees_json,status,terms_version,gmp_eligible,gmp_floor_price,repayment_due_date,eligible_sale_routes_json,aggregation_centres_json,settlement_route FROM fac_cohorts WHERE fac_id=? ORDER BY updated_at DESC LIMIT 200').bind(user.fac_id).all<any>(),
-    c.env.DB.prepare(`SELECT p.id,p.cohort_id,p.farmer_id,p.profile_json,p.presentation_source,p.afan_chapter,p.presenting_officer,p.agent_id,p.proposed_hectares,p.agreement_status,p.consent_status,p.status,p.verification_status,p.duplicate_flags_json,p.boa_decision_reference,p.created_at,p.updated_at,c.programme_name,c.crop,a.id AS allocation_id FROM fac_farmer_pipeline p JOIN fac_cohorts c ON c.id=p.cohort_id AND c.fac_id=p.fac_id LEFT JOIN fac_allocations a ON a.pipeline_id=p.id WHERE p.fac_id=? ORDER BY p.updated_at DESC LIMIT 500`).bind(user.fac_id).all<any>(),
+    c.env.DB.prepare('SELECT id,programme_name,season,crop,communities_json,farmer_target,hectare_target,status,terms_version,gmp_eligible,gmp_floor_price,repayment_due_date FROM fac_cohorts WHERE fac_id=? ORDER BY updated_at DESC LIMIT 200').bind(user.fac_id).all<any>(),
+    c.env.DB.prepare(`SELECT id,cohort_id,farmer_id,profile_json,presentation_source,afan_chapter,presenting_officer,agent_id,proposed_hectares,agreement_status,consent_status,status,verification_status,duplicate_flags_json,boa_decision_reference,created_at,updated_at FROM fac_farmer_pipeline WHERE fac_id=? ORDER BY updated_at DESC LIMIT 500`).bind(user.fac_id).all<any>(),
     c.env.DB.prepare(`SELECT a.id,a.cohort_id,a.pipeline_id,a.approved_hectares,a.financing_value,a.repayment_obligation,a.repayment_due_date,a.boa_approval_reference,a.conditions_json,a.status,c.programme_name,c.crop FROM fac_allocations a JOIN fac_cohorts c ON c.id=a.cohort_id WHERE a.fac_id=? ORDER BY a.updated_at DESC LIMIT 500`).bind(user.fac_id).all<any>()
   ]);
-  const cohorts=(cohortRows.results??[]).map((row:any)=>({...row,communities:JSON.parse(row.communities_json||'[]'),input_package:JSON.parse(row.input_package_json||'{}'),approved_fees:JSON.parse(row.approved_fees_json||'[]'),eligible_sale_routes:JSON.parse(row.eligible_sale_routes_json||'[]'),aggregation_centres:JSON.parse(row.aggregation_centres_json||'[]')}));
-  const pipeline=(pipelineRows.results??[]).map((row:any)=>{const profile=JSON.parse(row.profile_json||'{}');return {...row,profile:row.consent_status==='confirmed'?profile:{community:profile.community,crop:profile.crop,lga:profile.lga},duplicate_flags:JSON.parse(row.duplicate_flags_json||'[]')};});
+  const cohorts=(cohortRows.results??[]).map((row:any)=>({...row,communities:JSON.parse(row.communities_json||'[]')}));
+  const pipeline=(pipelineRows.results??[]).map((row:any)=>({...row,profile:JSON.parse(row.profile_json||'{}'),duplicate_flags:JSON.parse(row.duplicate_flags_json||'[]')}));
   const allocations=allocationRows.results??[];
   const approved=pipeline.filter((row:any)=>row.status==='approved').length;
   const verified=pipeline.filter((row:any)=>row.verification_status==='accepted').length;
   const declaredHectares=pipeline.reduce((sum:number,row:any)=>sum+Number(row.proposed_hectares||0),0);
   const allocatedHectares=allocations.filter((row:any)=>row.status==='approved').reduce((sum:number,row:any)=>sum+Number(row.approved_hectares||0),0);
-  return c.json({ organization:{id:org.id,company_name:org.company_name,legal_name:org.legal_name,status:org.status,boa_accreditation_status:org.boa_accreditation_status,reported_boa_accreditation_status:org.reported_boa_accreditation_status,coverage:JSON.parse(org.coverage_json||'[]')},fac_role:user.fac_role,cohorts,pipeline,allocations,summary:{farmers_presented:pipeline.length,farmers_verified:verified,farmers_approved:approved,declared_hectares:declaredHectares,allocated_hectares:allocatedHectares} });
+  return c.json({ organization:{id:org.id,company_name:org.company_name,legal_name:org.legal_name,status:org.status,boa_accreditation_status:org.boa_accreditation_status,coverage:JSON.parse(org.coverage_json||'[]')},fac_role:user.fac_role,cohorts,pipeline,allocations,summary:{farmers_presented:pipeline.length,farmers_verified:verified,farmers_approved:approved,declared_hectares:declaredHectares,allocated_hectares:allocatedHectares} });
 });
 
 app.post('/fac/cohorts/:cohort_id/farmers', async c => {
@@ -551,212 +531,12 @@ app.post('/fac/cohorts/:cohort_id/farmers', async c => {
   const lga=typeof profileInput.lga==='string'?profileInput.lga.trim().slice(0,100):'';
   const duplicatePhone=await c.env.DB.prepare('SELECT id FROM farmers WHERE phone=? COLLATE NOCASE LIMIT 1').bind(phone).first<any>();
   const duplicateProfile=await c.env.DB.prepare('SELECT id FROM farmers WHERE lower(name)=lower(?) AND lower(community)=lower(?) LIMIT 1').bind(name,community).first<any>();
-  const pipelinePhone=await c.env.DB.prepare("SELECT id FROM fac_farmer_pipeline WHERE json_extract(profile_json,'$.phone')=? LIMIT 1").bind(phone).first<any>();
-  const pipelineProfile=await c.env.DB.prepare("SELECT id FROM fac_farmer_pipeline WHERE lower(json_extract(profile_json,'$.name'))=lower(?) AND lower(json_extract(profile_json,'$.community'))=lower(?) LIMIT 1").bind(name,community).first<any>();
-  const flags=[...(duplicatePhone||pipelinePhone?['phone_match']:[]),...(duplicateProfile||pipelineProfile?['name_community_match']:[])];
+  const flags=[...(duplicatePhone?['phone_match']:[]),...(duplicateProfile?['name_community_match']:[])];
   const pipelineId=id();
   await c.env.DB.prepare(`INSERT INTO fac_farmer_pipeline(id,fac_id,cohort_id,profile_json,presentation_source,afan_chapter,presenting_officer,agent_id,proposed_hectares,agreement_status,consent_status,status,verification_status,duplicate_flags_json,created_by)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,'presented','not_started',?,?)`).bind(pipelineId,user.fac_id,cohort.id,JSON.stringify({name,phone,community,lga,crop}),source,source==='afan'?afanChapter:null,source==='afan'?presentingOfficer:null,typeof body?.agent_id==='string'?body.agent_id:null,hectares,agreement,consent?'confirmed':'pending',JSON.stringify(flags),user.id).run();
   await writeAudit(c.env.DB,user,'fac.farmer_presented','fac_farmer_pipeline',pipelineId,{fac_id:user.fac_id,cohort_id:cohort.id,source,duplicate_flags:flags});
   return c.json({pipeline_id:pipelineId,status:'presented',duplicate_review_required:flags.length>0},201);
-});
-
-app.get('/v1/hq/fac-inventory', async c => {
-  const user=await sessionUser(c); if (!user||user.role!=='hq') return c.json({error:'unauthorized'},401);
-  const facId=c.req.query('fac_id');
-  const rows=facId
-    ? await c.env.DB.prepare(`SELECT i.id,i.fac_id,i.cohort_id,i.item_name,i.sku,i.unit,i.store_location,COALESCE(SUM(e.quantity_delta),0) AS quantity_balance FROM fac_inventory_items i LEFT JOIN fac_inventory_events e ON e.item_id=i.id AND e.fac_id=i.fac_id WHERE i.fac_id=? GROUP BY i.id ORDER BY i.updated_at DESC LIMIT 500`).bind(facId).all<any>()
-    : await c.env.DB.prepare(`SELECT i.id,i.fac_id,i.cohort_id,i.item_name,i.sku,i.unit,i.store_location,COALESCE(SUM(e.quantity_delta),0) AS quantity_balance FROM fac_inventory_items i LEFT JOIN fac_inventory_events e ON e.item_id=i.id AND e.fac_id=i.fac_id GROUP BY i.id ORDER BY i.updated_at DESC LIMIT 1000`).all<any>();
-  return c.json({items:rows.results??[]});
-});
-
-app.get('/fac/inventory', async c => {
-  const user=await sessionUser(c);
-  if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
-  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
-  const items=await c.env.DB.prepare(`SELECT i.id,i.cohort_id,i.item_name,i.sku,i.unit,i.store_location,i.created_at,
-    COALESCE(SUM(e.quantity_delta),0) AS quantity_balance
-    FROM fac_inventory_items i LEFT JOIN fac_inventory_events e ON e.item_id=i.id AND e.fac_id=i.fac_id
-    WHERE i.fac_id=? GROUP BY i.id ORDER BY i.updated_at DESC LIMIT 500`).bind(user.fac_id).all<any>();
-  const events=await c.env.DB.prepare(`SELECT e.id,e.item_id,e.cohort_id,e.pipeline_id,e.agent_id,e.event_type,e.quantity,e.quantity_delta,e.destination_type,e.destination_ref,e.dispatch_event_id,e.acknowledgement_method,e.acknowledgement_reference,e.supplier_reference,e.reason,e.created_at,i.item_name,i.unit FROM fac_inventory_events e JOIN fac_inventory_items i ON i.id=e.item_id WHERE e.fac_id=? ORDER BY e.created_at DESC LIMIT 300`).bind(user.fac_id).all<any>();
-  const allocations=await c.env.DB.prepare(`SELECT a.id AS allocation_id,a.pipeline_id,a.cohort_id,l.item_id,l.approved_quantity,i.item_name,i.unit,p.profile_json FROM fac_allocations a JOIN fac_allocation_inputs l ON l.allocation_id=a.id AND l.fac_id=a.fac_id JOIN fac_inventory_items i ON i.id=l.item_id JOIN fac_farmer_pipeline p ON p.id=a.pipeline_id WHERE a.fac_id=? AND a.status='approved' AND a.cohort_id IN (SELECT id FROM fac_cohorts WHERE fac_id=? AND status='active') ORDER BY a.created_at DESC LIMIT 500`).bind(user.fac_id,user.fac_id).all<any>();
-  return c.json({items:items.results??[],events:events.results??[],farmer_input_allocations:(allocations.results??[]).map((row:any)=>({ ...row,farmer:JSON.parse(row.profile_json||'{}') }))});
-});
-
-app.post('/fac/inventory/items', async c => {
-  const user=await sessionUser(c);
-  if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
-  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
-  if (!facInventoryRoles.has(String(user.fac_role))) return c.json({error:'forbidden'},403);
-  let body:any; try { body=await c.req.json(); } catch { return c.json({error:'invalid_json'},400); }
-  const name=typeof body?.item_name==='string'?body.item_name.trim().slice(0,160):'';
-  const unit=typeof body?.unit==='string'?body.unit.trim().slice(0,40):'';
-  const location=typeof body?.store_location==='string'?body.store_location.trim().slice(0,160):'';
-  const sku=typeof body?.sku==='string'?body.sku.trim().slice(0,80):'';
-  const cohortId=typeof body?.cohort_id==='string'?body.cohort_id:null;
-  if (!name||!unit||!location) return c.json({error:'invalid_inventory_item',message:'Item, unit, and store location are required.'},400);
-  if (cohortId&&!await c.env.DB.prepare('SELECT id FROM fac_cohorts WHERE id=? AND fac_id=?').bind(cohortId,user.fac_id).first<any>()) return c.json({error:'cohort_out_of_scope'},404);
-  const itemId=id();
-  await c.env.DB.prepare('INSERT INTO fac_inventory_items(id,fac_id,cohort_id,item_name,sku,unit,store_location,created_by) VALUES(?,?,?,?,?,?,?,?)').bind(itemId,user.fac_id,cohortId,name,sku||null,unit,location,user.id).run();
-  await writeAudit(c.env.DB,user,'fac.inventory_item_created','fac_inventory_item',itemId,{fac_id:user.fac_id,cohort_id:cohortId,item_name:name,unit,store_location:location});
-  return c.json({item_id:itemId},201);
-});
-
-app.post('/fac/inventory/items/:item_id/events', async c => {
-  const user=await sessionUser(c);
-  if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
-  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
-  if (!facInventoryRoles.has(String(user.fac_role))) return c.json({error:'forbidden'},403);
-  let body:any; try { body=await c.req.json(); } catch { return c.json({error:'invalid_json'},400); }
-  const itemId=c.req.param('item_id'), eventType=String(body?.event_type??''), quantity=Number(body?.quantity);
-  const idempotencyKey=c.req.header('idempotency-key')?.trim()||'';
-  if (!['received','dispatch','acknowledgement','loss','damage','return'].includes(eventType)||!Number.isFinite(quantity)||quantity<=0||quantity>1e9||idempotencyKey.length<8||idempotencyKey.length>120) return c.json({error:'invalid_inventory_event',message:'Choose a valid inventory event, quantity, and an Idempotency-Key of 8 to 120 characters.'},400);
-  const item=await c.env.DB.prepare('SELECT id,fac_id,cohort_id,item_name,unit FROM fac_inventory_items WHERE id=? AND fac_id=?').bind(itemId,user.fac_id).first<any>();
-  if (!item) return c.json({error:'inventory_item_not_found'},404);
-  const prior=await c.env.DB.prepare('SELECT id,event_type,quantity FROM fac_inventory_events WHERE fac_id=? AND idempotency_key=?').bind(user.fac_id,idempotencyKey).first<any>();
-  if (prior) return c.json({event_id:prior.id,status:'already_recorded',event_type:prior.event_type,quantity:prior.quantity},200);
-  const pipelineId=typeof body?.pipeline_id==='string'?body.pipeline_id:null;
-  const agentId=typeof body?.agent_id==='string'?body.agent_id:null;
-  const destinationType=typeof body?.destination_type==='string'?body.destination_type:null;
-  const destinationRef=typeof body?.destination_ref==='string'?body.destination_ref.trim().slice(0,160):null;
-  const reason=typeof body?.reason==='string'?body.reason.trim().slice(0,500):'';
-  const dispatchEventId=typeof body?.dispatch_event_id==='string'?body.dispatch_event_id:null;
-  const acknowledgementMethod=typeof body?.acknowledgement_method==='string'?body.acknowledgement_method:null;
-  const acknowledgementReference=typeof body?.acknowledgement_reference==='string'?body.acknowledgement_reference.trim().slice(0,160):null;
-  const supplierReference=typeof body?.supplier_reference==='string'?body.supplier_reference.trim().slice(0,160):null;
-  if (['loss','damage','return'].includes(eventType)&&reason.length<10) return c.json({error:'reason_required'},400);
-  if (eventType==='dispatch'&&!['community','agent','farmer'].includes(String(destinationType))) return c.json({error:'dispatch_destination_required'},400);
-  if (eventType==='dispatch'&&!destinationRef) return c.json({error:'dispatch_destination_required'},400);
-  if (eventType==='dispatch'&&destinationType==='agent') {
-    if (!agentId||!await c.env.DB.prepare(`SELECT id FROM agents WHERE id=? AND EXISTS(SELECT 1 FROM fac_farmer_pipeline p WHERE p.fac_id=? AND p.agent_id=agents.id)`).bind(agentId,user.fac_id).first<any>()) return c.json({error:'agent_out_of_scope'},404);
-  }
-  if (eventType==='dispatch'&&destinationType==='farmer') {
-    if (!pipelineId) return c.json({error:'approved_farmer_allocation_required'},409);
-    const allocation=await c.env.DB.prepare(`SELECT a.id FROM fac_allocations a JOIN fac_farmer_pipeline p ON p.id=a.pipeline_id AND p.fac_id=a.fac_id JOIN fac_cohorts c ON c.id=a.cohort_id AND c.fac_id=a.fac_id JOIN fac_allocation_inputs l ON l.allocation_id=a.id AND l.item_id=? WHERE p.id=? AND a.fac_id=? AND p.status='approved' AND p.consent_status='confirmed' AND a.status='approved' AND c.status='active'`).bind(itemId,pipelineId,user.fac_id).first<any>();
-    if (!allocation) return c.json({error:'approved_farmer_input_allocation_required',message:'The farmer must have an active approved BOA allocation and an approved quantity for this item.'},409);
-  }
-  if (eventType==='acknowledgement') {
-    if (!dispatchEventId||!['otp','whatsapp','signature','thumbprint','witnessed_verbal'].includes(String(acknowledgementMethod))) return c.json({error:'acknowledgement_proof_required'},400);
-    const dispatch=await c.env.DB.prepare("SELECT id,quantity FROM fac_inventory_events WHERE id=? AND fac_id=? AND item_id=? AND event_type='dispatch'").bind(dispatchEventId,user.fac_id,itemId).first<any>();
-    if (!dispatch) return c.json({error:'dispatch_not_found'},404);
-    const priorAcknowledged=await c.env.DB.prepare("SELECT COALESCE(SUM(quantity),0) AS quantity FROM fac_inventory_events WHERE dispatch_event_id=? AND event_type='acknowledgement'").bind(dispatchEventId).first<any>();
-    if (Number(priorAcknowledged?.quantity??0)+quantity>Number(dispatch.quantity)) return c.json({error:'acknowledgement_exceeds_dispatch'},422);
-  }
-  const quantityDelta=eventType==='received'||eventType==='return'?quantity:eventType==='acknowledgement'?0:-quantity;
-  let allocationInput:any=null;
-  if (eventType==='dispatch'&&destinationType==='farmer') allocationInput=await c.env.DB.prepare(`SELECT l.approved_quantity,a.id AS allocation_id FROM fac_allocation_inputs l JOIN fac_allocations a ON a.id=l.allocation_id WHERE l.fac_id=? AND l.item_id=? AND a.pipeline_id=? AND a.status='approved'`).bind(user.fac_id,itemId,pipelineId).first<any>();
-  const eventId=id();
-  const inserted=await c.env.DB.prepare(`INSERT INTO fac_inventory_events(id,fac_id,item_id,cohort_id,pipeline_id,agent_id,event_type,quantity,quantity_delta,destination_type,destination_ref,dispatch_event_id,acknowledgement_method,acknowledgement_reference,supplier_reference,reason,idempotency_key,actor_id)
-    SELECT ?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,? WHERE
-    (SELECT COALESCE(SUM(quantity_delta),0) FROM fac_inventory_events WHERE fac_id=? AND item_id=?)+? >= 0
-    AND (?!='farmer' OR ?!='dispatch' OR (SELECT COALESCE(SUM(quantity),0) FROM fac_inventory_events WHERE fac_id=? AND item_id=? AND pipeline_id=? AND event_type='dispatch')+?<=?)
-    AND (?!='acknowledgement' OR (SELECT COALESCE(SUM(quantity),0) FROM fac_inventory_events WHERE dispatch_event_id=? AND event_type='acknowledgement')+?<=(SELECT quantity FROM fac_inventory_events WHERE id=? AND fac_id=? AND item_id=? AND event_type='dispatch'))
-    RETURNING id`).bind(eventId,user.fac_id,itemId,item.cohort_id,pipelineId,agentId,eventType,quantity,quantityDelta,destinationType,destinationRef,dispatchEventId,acknowledgementMethod,acknowledgementReference,supplierReference,reason||null,idempotencyKey,user.id,user.fac_id,itemId,quantityDelta,destinationType,eventType,user.fac_id,itemId,pipelineId,quantity,Number(allocationInput?.approved_quantity??1e18),eventType,dispatchEventId,quantity,dispatchEventId,user.fac_id,itemId).first<any>();
-  if (!inserted) return c.json({error:eventType==='dispatch'&&destinationType==='farmer'?'approved_input_quantity_exceeded':'insufficient_stock_or_duplicate_event'},409);
-  await c.env.DB.prepare('UPDATE fac_inventory_items SET updated_at=CURRENT_TIMESTAMP WHERE id=? AND fac_id=?').bind(itemId,user.fac_id).run();
-  await writeAudit(c.env.DB,user,`fac.inventory.${eventType}`,'fac_inventory_item',itemId,{event_id:eventId,fac_id:user.fac_id,quantity,event_type:eventType,pipeline_id:pipelineId,destination_type:destinationType,reason:reason||null});
-  return c.json({event_id:eventId,status:'recorded',quantity_delta:quantityDelta},201);
-});
-
-app.get('/fac/equipment', async c => {
-  const user=await sessionUser(c); if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
-  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
-  const rows=await c.env.DB.prepare('SELECT id,cohort_id,asset_name,category,serial_number,condition,status,custodian_type,custodian_ref,return_or_ownership_terms,created_at,updated_at FROM fac_equipment_assets WHERE fac_id=? ORDER BY updated_at DESC LIMIT 500').bind(user.fac_id).all<any>();
-  return c.json({equipment:rows.results??[]});
-});
-
-app.post('/fac/equipment', async c => {
-  const user=await sessionUser(c); if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
-  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
-  if (!facInventoryRoles.has(String(user.fac_role))) return c.json({error:'forbidden'},403);
-  let body:any; try { body=await c.req.json(); } catch { return c.json({error:'invalid_json'},400); }
-  const name=typeof body?.asset_name==='string'?body.asset_name.trim().slice(0,160):'', category=typeof body?.category==='string'?body.category.trim().slice(0,80):'', serial=typeof body?.serial_number==='string'?body.serial_number.trim().slice(0,120):'', terms=typeof body?.return_or_ownership_terms==='string'?body.return_or_ownership_terms.trim().slice(0,500):'';
-  const cohortId=typeof body?.cohort_id==='string'?body.cohort_id:null;
-  if (!name||!category||!serial||terms.length<4) return c.json({error:'invalid_equipment',message:'Name, category, serial number, and ownership/return terms are required.'},400);
-  if (cohortId&&!await c.env.DB.prepare('SELECT id FROM fac_cohorts WHERE id=? AND fac_id=?').bind(cohortId,user.fac_id).first<any>()) return c.json({error:'cohort_out_of_scope'},404);
-  const assetId=id();
-  await c.env.DB.prepare('INSERT INTO fac_equipment_assets(id,fac_id,cohort_id,asset_name,category,serial_number,return_or_ownership_terms,created_by) VALUES(?,?,?,?,?,?,?,?)').bind(assetId,user.fac_id,cohortId,name,category,serial,terms,user.id).run();
-  await c.env.DB.prepare("INSERT INTO fac_equipment_events(id,asset_id,fac_id,actor_id,action,previous_json,next_json,reason) VALUES(?,?,?,?,'registered','{}',?,'Asset registered')").bind(id(),assetId,user.fac_id,user.id,JSON.stringify({status:'in_store',condition:'good',custodian_type:'fac'})).run();
-  await writeAudit(c.env.DB,user,'fac.equipment.registered','fac_equipment_asset',assetId,{fac_id:user.fac_id,category,serial_number:serial});
-  return c.json({asset_id:assetId},201);
-});
-
-app.patch('/fac/equipment/:asset_id', async c => {
-  const user=await sessionUser(c); if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
-  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
-  if (!facInventoryRoles.has(String(user.fac_role))) return c.json({error:'forbidden'},403);
-  let body:any; try { body=await c.req.json(); } catch { return c.json({error:'invalid_json'},400); }
-  const reason=typeof body?.reason==='string'?body.reason.trim().slice(0,500):'';
-  if (reason.length<4) return c.json({error:'reason_required'},400);
-  const asset=await c.env.DB.prepare('SELECT * FROM fac_equipment_assets WHERE id=? AND fac_id=?').bind(c.req.param('asset_id'),user.fac_id).first<any>();
-  if (!asset) return c.json({error:'equipment_not_found'},404);
-  const condition=['new','good','needs_repair','damaged','lost'].includes(body?.condition)?body.condition:asset.condition;
-  const status=['in_store','assigned','returned','retired','lost'].includes(body?.status)?body.status:asset.status;
-  const custodianType=['fac','agent','farmer'].includes(body?.custodian_type)?body.custodian_type:asset.custodian_type;
-  const custodianRef=typeof body?.custodian_ref==='string'?body.custodian_ref.trim().slice(0,160):null;
-  if (status==='assigned'&&custodianType!=='fac'&&!custodianRef) return c.json({error:'custodian_required'},400);
-  if (custodianType==='farmer'&&custodianRef&&!await c.env.DB.prepare('SELECT id FROM fac_farmer_pipeline WHERE id=? AND fac_id=?').bind(custodianRef,user.fac_id).first<any>()) return c.json({error:'custodian_out_of_scope'},404);
-  if (custodianType==='agent'&&custodianRef&&!await c.env.DB.prepare('SELECT id FROM agents WHERE id=? AND EXISTS(SELECT 1 FROM fac_farmer_pipeline p WHERE p.fac_id=? AND p.agent_id=agents.id)').bind(custodianRef,user.fac_id).first<any>()) return c.json({error:'custodian_out_of_scope'},404);
-  const next={condition,status,custodian_type:custodianType,custodian_ref:custodianRef};
-  await c.env.DB.batch([
-    c.env.DB.prepare('UPDATE fac_equipment_assets SET condition=?,status=?,custodian_type=?,custodian_ref=?,updated_at=CURRENT_TIMESTAMP WHERE id=? AND fac_id=?').bind(condition,status,custodianType,custodianRef,asset.id,user.fac_id),
-    c.env.DB.prepare('INSERT INTO fac_equipment_events(id,asset_id,fac_id,actor_id,action,previous_json,next_json,reason) VALUES(?,?,?,?,?,?,?,?)').bind(id(),asset.id,user.fac_id,user.id,'custody_or_condition_changed',JSON.stringify({condition:asset.condition,status:asset.status,custodian_type:asset.custodian_type,custodian_ref:asset.custodian_ref}),JSON.stringify(next),reason)
-  ]);
-  await writeAudit(c.env.DB,user,'fac.equipment.updated','fac_equipment_asset',asset.id,{fac_id:user.fac_id,...next,reason});
-  return c.json({asset_id:asset.id,...next});
-});
-
-app.post('/fac/tasks', async c => {
-  const user=await sessionUser(c); if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
-  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
-  if (!facFieldRoles.has(String(user.fac_role))) return c.json({error:'forbidden'},403);
-  let body:any; try { body=await c.req.json(); } catch { return c.json({error:'invalid_json'},400); }
-  const pipelineId=typeof body?.pipeline_id==='string'?body.pipeline_id:'', type=typeof body?.task_type==='string'?body.task_type:'', due=typeof body?.due_date==='string'?body.due_date:'';
-  const typeTitles:Record<string,string>={planting_check:'Planting confirmation',input_use_check:'Input-use check',germination_check:'Germination check',weeding_fertiliser_check:'Weeding and fertiliser timing',irrigation_check:'Irrigation check',pest_disease_report:'Pest or disease report',crop_progress:'Crop progress visit',pre_harvest:'Pre-harvest readiness',harvest_scheduling:'Harvest scheduling'};
-  if (!typeTitles[type]||!/^[0-9]{4}-[0-9]{2}-[0-9]{2}$/.test(due)||!Number.isFinite(Date.parse(`${due}T00:00:00Z`))) return c.json({error:'invalid_field_task'},400);
-  const pipeline=await c.env.DB.prepare(`SELECT p.id,p.fac_id,p.cohort_id,p.farmer_id,p.agent_id,p.profile_json,p.consent_status,p.status,p.verification_status,c.status AS cohort_status FROM fac_farmer_pipeline p JOIN fac_cohorts c ON c.id=p.cohort_id AND c.fac_id=p.fac_id WHERE p.id=? AND p.fac_id=?`).bind(pipelineId,user.fac_id).first<any>();
-  if (!pipeline||pipeline.cohort_status!=='active'||!pipeline.agent_id||!pipeline.farmer_id) return c.json({error:'assigned_agent_and_farmer_required'},409);
-  const plot=await c.env.DB.prepare('SELECT id,declared_crop,community FROM plots WHERE farmer_id=? AND agent_id=? ORDER BY updated_at DESC LIMIT 1').bind(pipeline.farmer_id,pipeline.agent_id).first<any>();
-  if (!plot) return c.json({error:'assigned_plot_required'},409);
-  const agent=await c.env.DB.prepare('SELECT a.name,a.unique_agent_id,a.community FROM agents a WHERE a.id=? AND EXISTS(SELECT 1 FROM agent_auth_users u WHERE u.agent_id=a.id AND u.active=1)').bind(pipeline.agent_id).first<any>();
-  if (!agent) return c.json({error:'assigned_agent_not_found'},409);
-  const taskId=id(),profile=JSON.parse(pipeline.profile_json||'{}');
-  const task={title:typeTitles[type],detail:typeof body?.detail==='string'?body.detail.trim().slice(0,500):'',due_date:due,time:due,taskType:type,farmerId:pipeline.farmer_id,plotId:plot.id,agentId:agent.unique_agent_id,agentName:agent.name,assignedAgent:agent.name,community:plot.community||profile.community||agent.community||'',crop:plot.declared_crop,facId:user.fac_id,facCohortId:pipeline.cohort_id,facPipelineId:pipeline.id,done:false,status:'assigned'};
-  await c.env.DB.prepare("INSERT INTO app_records(collection,id,value_json,idempotency_key) VALUES('tasks',?,?,?)").bind(taskId,JSON.stringify(task),`fac-field-task-${taskId}`).run();
-  await writeAudit(c.env.DB,user,'fac.field_task_assigned','task',taskId,{fac_id:user.fac_id,cohort_id:pipeline.cohort_id,pipeline_id:pipeline.id,agent_id:pipeline.agent_id,task_type:type,due_date:due});
-  return c.json({task_id:taskId,status:'assigned',task},201);
-});
-
-app.get('/fac/tasks', async c => {
-  const user=await sessionUser(c); if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
-  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
-  const rows=await c.env.DB.prepare("SELECT id,value_json FROM app_records WHERE collection='tasks' AND json_extract(value_json,'$.facId')=? ORDER BY updated_at DESC LIMIT 300").bind(user.fac_id).all<any>();
-  return c.json({tasks:(rows.results??[]).flatMap((row:any)=>{try{return [{id:row.id,...JSON.parse(row.value_json)}]}catch{return []}})});
-});
-
-app.post('/fac/pipeline/:pipeline_id/observations', async c => {
-  const user=await sessionUser(c); if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
-  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
-  if (!facFieldRoles.has(String(user.fac_role))) return c.json({error:'forbidden'},403);
-  let body:any; try { body=await c.req.json(); } catch { return c.json({error:'invalid_json'},400); }
-  const pipeline=await c.env.DB.prepare('SELECT id,cohort_id,fac_id FROM fac_farmer_pipeline WHERE id=? AND fac_id=?').bind(c.req.param('pipeline_id'),user.fac_id).first<any>();
-  if (!pipeline) return c.json({error:'pipeline_not_found'},404);
-  const stage=typeof body?.crop_stage==='string'?body.crop_stage.trim().slice(0,100):'';
-  const irrigation=['not_assessed','none','support_needed','urgent'].includes(body?.irrigation_need)?body.irrigation_need:'not_assessed';
-  const min=body?.expected_yield_min_kg==null||body.expected_yield_min_kg===''?null:Number(body.expected_yield_min_kg),max=body?.expected_yield_max_kg==null||body.expected_yield_max_kg===''?null:Number(body.expected_yield_max_kg);
-  const confidence=['low','medium','high'].includes(body?.confidence)?body.confidence:'low';
-  if (!stage||(min!==null&&(!Number.isFinite(min)||min<0))||(max!==null&&(!Number.isFinite(max)||max<0))||(min!==null&&max!==null&&max<min)) return c.json({error:'invalid_crop_observation'},400);
-  const obsId=id(),risk=typeof body?.risk_summary==='string'?body.risk_summary.trim().slice(0,500):'',next=typeof body?.next_action==='string'?body.next_action.trim().slice(0,500):'';
-  await c.env.DB.prepare(`INSERT INTO fac_crop_observations(id,fac_id,cohort_id,pipeline_id,crop_stage,planted_on,water_source,irrigation_need,expected_yield_min_kg,expected_yield_max_kg,confidence,risk_summary,next_action,recorded_by) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).bind(obsId,user.fac_id,pipeline.cohort_id,pipeline.id,stage,typeof body?.planted_on==='string'?body.planted_on:null,typeof body?.water_source==='string'?body.water_source.trim().slice(0,100):null,irrigation,min,max,confidence,risk,next,user.id).run();
-  await writeAudit(c.env.DB,user,'fac.crop_observation_recorded','fac_crop_observation',obsId,{fac_id:user.fac_id,pipeline_id:pipeline.id,crop_stage:stage,confidence,irrigation_need:irrigation,forecast_range_recorded:min!==null||max!==null});
-  return c.json({observation_id:obsId,status:'recorded',forecast_is_estimate:true},201);
-});
-
-app.get('/fac/observations', async c => {
-  const user=await sessionUser(c); if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
-  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
-  const rows=await c.env.DB.prepare(`SELECT o.id,o.cohort_id,o.pipeline_id,o.crop_stage,o.planted_on,o.water_source,o.irrigation_need,o.expected_yield_min_kg,o.expected_yield_max_kg,o.confidence,o.risk_summary,o.next_action,o.created_at,p.profile_json,p.consent_status FROM fac_crop_observations o JOIN fac_farmer_pipeline p ON p.id=o.pipeline_id AND p.fac_id=o.fac_id WHERE o.fac_id=? ORDER BY o.created_at DESC LIMIT 500`).bind(user.fac_id).all<any>();
-  return c.json({observations:(rows.results??[]).map((row:any)=>{const profile=JSON.parse(row.profile_json||'{}');return {...row,farmer_label:row.consent_status==='confirmed'?profile.name:'Farmer details pending consent'};})});
 });
 
 app.patch('/v1/hq/fac-pipeline/:pipeline_id', async c => {
@@ -797,34 +577,13 @@ app.post('/v1/hq/fac-allocations', async c => {
   const pipeline=await c.env.DB.prepare(`SELECT p.id,p.fac_id,p.cohort_id,p.status,p.proposed_hectares,p.boa_decision_reference,c.status AS cohort_status,o.status AS fac_status FROM fac_farmer_pipeline p JOIN fac_cohorts c ON c.id=p.cohort_id AND c.fac_id=p.fac_id JOIN fac_organizations o ON o.id=p.fac_id WHERE p.id=?`).bind(pipelineId).first<any>();
   if (!pipeline) return c.json({error:'pipeline_not_found'},404);
   if (pipeline.status!=='approved'||pipeline.fac_status!=='approved') return c.json({error:'approval_required',message:'The FAC and farmer must be approved before creating an allocation.'},409);
-  if (pipeline.cohort_status!=='active'||approvedHa>Number(pipeline.proposed_hectares)) return c.json({error:'allocation_out_of_bounds',message:'The cohort must be active and approved hectares cannot exceed the proposed area.'},422);
+  if (pipeline.cohort_status==='closed'||approvedHa>Number(pipeline.proposed_hectares)) return c.json({error:'allocation_out_of_bounds',message:'Approved hectares cannot exceed the proposed area and the cohort must be open.'},422);
   if (pipeline.boa_decision_reference!==reference) return c.json({error:'boa_reference_mismatch',message:'Use the BOA reference recorded on the farmer approval.'},409);
-  const prior=await c.env.DB.prepare('SELECT id,status FROM fac_allocations WHERE cohort_id=? AND pipeline_id=?').bind(pipeline.cohort_id,pipelineId).first<any>();
-  if (prior) return c.json({allocation_id:prior.id,status:prior.status},200);
   const allocationId=id();
   await c.env.DB.prepare(`INSERT INTO fac_allocations(id,fac_id,cohort_id,pipeline_id,approved_hectares,input_package_json,financing_value,repayment_obligation,repayment_due_date,boa_approval_reference,conditions_json,status,created_by,approved_by)
     VALUES(?,?,?,?,?,?,?,?,?,?,?,'approved',?,?)`).bind(allocationId,pipeline.fac_id,pipeline.cohort_id,pipelineId,approvedHa,JSON.stringify(body?.input_package&&typeof body.input_package==='object'?body.input_package:{}),financing,obligation,typeof body?.repayment_due_date==='string'?body.repayment_due_date:null,reference,JSON.stringify(safeStringList(body?.conditions,50,240)),user.id,user.id).run();
   await writeAudit(c.env.DB,user,'fac.allocation_approved','fac_allocation',allocationId,{fac_id:pipeline.fac_id,cohort_id:pipeline.cohort_id,pipeline_id:pipelineId,approved_hectares:approvedHa,boa_approval_reference:reference});
   return c.json({allocation_id:allocationId,status:'approved'},201);
-});
-
-app.post('/v1/hq/fac-allocations/:allocation_id/input-lines', async c => {
-  const user=await sessionUser(c); if (!user||user.role!=='hq') return c.json({error:'unauthorized'},401);
-  let body:any; try { body=await c.req.json(); } catch { return c.json({error:'invalid_json'},400); }
-  const itemId=typeof body?.item_id==='string'?body.item_id:'';
-  const quantity=Number(body?.approved_quantity);
-  if (!itemId||!Number.isFinite(quantity)||quantity<=0) return c.json({error:'invalid_input_allocation'},400);
-  const allocation=await c.env.DB.prepare("SELECT a.id,a.fac_id,a.pipeline_id,a.status,p.farmer_id,c.status AS cohort_status FROM fac_allocations a JOIN fac_farmer_pipeline p ON p.id=a.pipeline_id JOIN fac_cohorts c ON c.id=a.cohort_id WHERE a.id=?").bind(c.req.param('allocation_id')).first<any>();
-  if (!allocation||allocation.status!=='approved'||allocation.cohort_status!=='active') return c.json({error:'active_approved_allocation_required'},409);
-  const item=await c.env.DB.prepare('SELECT id FROM fac_inventory_items WHERE id=? AND fac_id=?').bind(itemId,allocation.fac_id).first<any>();
-  if (!item) return c.json({error:'inventory_item_out_of_scope'},404);
-  const dispatched=await c.env.DB.prepare("SELECT COALESCE(SUM(quantity),0) AS quantity FROM fac_inventory_events WHERE fac_id=? AND item_id=? AND pipeline_id=? AND event_type='dispatch'").bind(allocation.fac_id,itemId,allocation.pipeline_id).first<any>();
-  if (quantity<Number(dispatched?.quantity??0)) return c.json({error:'approved_quantity_below_dispatched'},409);
-  const lineId=id();
-  await c.env.DB.prepare(`INSERT INTO fac_allocation_inputs(id,fac_id,allocation_id,item_id,approved_quantity,approved_by) VALUES(?,?,?,?,?,?)
-    ON CONFLICT(allocation_id,item_id) DO UPDATE SET approved_quantity=excluded.approved_quantity,approved_by=excluded.approved_by,updated_at=CURRENT_TIMESTAMP`).bind(lineId,allocation.fac_id,allocation.id,itemId,quantity,user.id).run();
-  await writeAudit(c.env.DB,user,'fac.allocation_input_approved','fac_allocation_input',lineId,{fac_id:allocation.fac_id,allocation_id:allocation.id,item_id:itemId,approved_quantity:quantity});
-  return c.json({allocation_id:allocation.id,item_id:itemId,approved_quantity:quantity},201);
 });
 
 app.get('/aggregator/dashboard', async c => {
@@ -1262,28 +1021,6 @@ app.post('/v1/hq/field-tasks', async c => {
   await c.env.DB.prepare("INSERT INTO app_records(collection,id,value_json,idempotency_key) VALUES('tasks',?,?,?)").bind(taskId,JSON.stringify(task),`hq-field-task-${taskId}`).run();
   await writeAudit(c.env.DB,user,'field_task.assigned','task',taskId,{ agent_id: agent.id, farmer_id: farmer.id, plot_id: plot.id, task_type: type, due_date: due });
   return c.json({ task_id: taskId, status: 'assigned', task }, 201);
-});
-
-app.post('/v1/agent/tasks/:task_id/status', async c => {
-  const user=await sessionUser(c);
-  if (!user||user.role!=='agent'||!user.agent_id) return c.json({error:'unauthorized'},401);
-  let body:any; try { body=await c.req.json(); } catch { return c.json({error:'invalid_json'},400); }
-  const status=typeof body?.status==='string'?body.status:'';
-  const note=typeof body?.completion_note==='string'?body.completion_note.trim().slice(0,500):'';
-  if (!['in_progress','completed'].includes(status)) return c.json({error:'invalid_task_status'},400);
-  if (status==='completed'&&note.length<10) return c.json({error:'completion_note_required',message:'Add a short note of at least 10 characters to record the field work completed.'},422);
-  const agent=await c.env.DB.prepare('SELECT id,name,unique_agent_id FROM agents WHERE id=?').bind(user.agent_id).first<any>();
-  if (!agent) return c.json({error:'agent_not_found'},404);
-  const row=await c.env.DB.prepare("SELECT id,value_json FROM app_records WHERE collection='tasks' AND id=?").bind(c.req.param('task_id')).first<any>();
-  if (!row) return c.json({error:'task_not_found'},404);
-  let task:any; try { task=JSON.parse(row.value_json); } catch { return c.json({error:'task_unavailable'},409); }
-  const assigned=typeof task.agentId==='string'?task.agentId===agent.unique_agent_id:whatsappTaskMatches(task,agent);
-  if (!assigned) { await writeAudit(c.env.DB,user,'task.access_denied','task',row.id,{action:'status_update'}); return c.json({error:'task_out_of_scope'},403); }
-  if (task.status==='cancelled'||task.done===true) return c.json({error:'task_already_closed'},409);
-  const now=new Date().toISOString();
-  await c.env.DB.prepare(`UPDATE app_records SET value_json=json_set(value_json,'$.status',?,'$.done',json(?),'$.completion_note',?,'$.updated_at',?,'$.completed_at',?) WHERE collection='tasks' AND id=?`).bind(status,status==='completed'?'true':'false',note||null,now,status==='completed'?now:null,row.id).run();
-  await writeAudit(c.env.DB,user,`field_task.${status}`,'task',row.id,{fac_id:task.facId??null,task_type:task.taskType??null,completion_note:note||null});
-  return c.json({task_id:row.id,status,done:status==='completed'});
 });
 
 app.get('/v1/hq/evidence-packages/:package_id/files/:file_id', async c => {
