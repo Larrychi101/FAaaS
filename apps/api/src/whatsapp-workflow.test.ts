@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { consumeInboundWhatsApp, queueConsumerFor } from './index.ts';
+import { consumeInboundWhatsApp, queueConsumerFor, sendWhatsAppText } from './index.ts';
 
 type Message={wa_message_id:string;phone_e164:string;payload_json:string;status:string;received_at:string;agent_id?:string|null};
 function whatsappEnv(options:{session?:any;messages?:Message[]}={}) {
@@ -55,6 +55,18 @@ test('queue dispatch recognizes staging and legacy queue names',()=>{
   assert.equal(queueConsumerFor('faaas-zoho-sync'),'zoho');
   assert.equal(queueConsumerFor('faaas-review-staging-zoho'),'zoho');
   assert.equal(queueConsumerFor('unknown-queue'),null);
+});
+
+test('WhatsApp outbound HTTP failure is recorded with a safe provider code',async()=>{
+  const writes:any[]=[];
+  const db:any={prepare(sql:string){let params:unknown[]=[];return {bind(...values:unknown[]){params=values;return this;},async first(){if(sql.includes('SELECT agent_id FROM whatsapp_identities'))return {agent_id:'agent-a'};return null;},async run(){writes.push({sql,params});return {success:true,meta:{changes:1}};}};}};
+  const env:any={DB:db,WHATSAPP_ACCESS_TOKEN:'test-token',WHATSAPP_PHONE_NUMBER_ID:'phone-id',WHATSAPP_API_VERSION:'v21.0'};
+  const originalFetch=globalThis.fetch;
+  globalThis.fetch=async()=>Response.json({error:{code:190,message:'secret-safe-provider-result'}},{status:401});
+  try{
+    await assert.rejects(()=>sendWhatsAppText(env,'+2348012345678','confirmation'),/whatsapp_send_failed_401_190/);
+    assert.equal(writes.some(write=>write.sql.includes('INSERT INTO whatsapp_outbound_messages')&&write.params.at(-1)==='whatsapp_send_failed_401_190'),true);
+  }finally{globalThis.fetch=originalFetch;}
 });
 
 test('WhatsApp defaults pins CENTRE then BOUNDARY and applies explicit ISSUE once',async()=>{

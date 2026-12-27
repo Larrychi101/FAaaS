@@ -5,7 +5,7 @@ import { GREENSCAPE } from '@faaas/shared';
 import { plotBounds, validateInferenceEvidence, validatePolygonCollection } from './greenscape-review.ts';
 import { defaultLocationLabel, polygonAgreementMetricsM2, polygonSource, walkedPolygon } from './field-workflow.ts';
 
-type Env = { Bindings: { DB: D1Database; ASSETS: R2Bucket; ANALYSIS_QUEUE: Queue; WHATSAPP_QUEUE: Queue; ZOHO_QUEUE: Queue; CONFIG: KVNamespace; MODEL_VERSION: string; GREENSCAPE_CHECKPOINT_SHA256: string; GREENSCAPE_PREPROCESSING_VERSION: string; GREENSCAPE_API_URL: string; ENVIRONMENT?: string; WEB_ORIGIN?: string; PUBLIC_WEB_URL?: string; RESEND_API_KEY?: string; RESET_EMAIL_FROM?: string; NIPOST_POSTCODE_LOOKUP_URL?: string; NIPOST_API_KEY?: string; WHATSAPP_API_VERSION: string; ZOHO_ACCOUNTS_URL: string; ZOHO_API_DOMAIN: string; ZOHO_BIGIN_MODULE: string; ZOHO_FIELD_MAP_JSON: string; WHATSAPP_TEMPLATE_NAME: string; R2_BUCKET: string; R2_ENDPOINT_URL?: string; R2_ACCESS_KEY_ID?: string; R2_SECRET_ACCESS_KEY?: string; GREENSCAPE_API_KEY?: string; HF_SPACE_TOKEN?: string; API_SERVICE_TOKEN?: string; WHATSAPP_VERIFY_TOKEN?: string; WHATSAPP_APP_SECRET?: string; WHATSAPP_TOKEN?: string; WHATSAPP_ACCESS_TOKEN?: string; WHATSAPP_PHONE_NUMBER_ID?: string; WHATSAPP_PUBLIC_NUMBER?: string; PUBLIC_FARMER_APPLICATIONS_ENABLED?: string; PUBLIC_AGENT_APPLICATIONS_ENABLED?: string; WAITLIST_ENABLED?: string; AGENT_WHATSAPP_INTAKE_ENABLED?: string; EVIDENCE_SUBMISSION_ENABLED?: string; GREENSCAPE_JOBS_ENABLED?: string; BUYER_BATCH_RELEASE_ENABLED?: string; ZOHO_SYNC_ENABLED?: string; NOTIFICATIONS_ENABLED?: string; ZOHO_CLIENT_ID?: string; ZOHO_CLIENT_SECRET?: string; ZOHO_REFRESH_TOKEN?: string } };
+type Env = { Bindings: { DB: D1Database; ASSETS: R2Bucket; ANALYSIS_QUEUE: Queue; WHATSAPP_QUEUE: Queue; ZOHO_QUEUE: Queue; CONFIG: KVNamespace; MODEL_VERSION: string; GREENSCAPE_CHECKPOINT_SHA256: string; GREENSCAPE_PREPROCESSING_VERSION: string; GREENSCAPE_API_URL: string; ENVIRONMENT?: string; WEB_ORIGIN?: string; PUBLIC_WEB_URL?: string; RESEND_API_KEY?: string; RESET_EMAIL_FROM?: string; NIPOST_POSTCODE_LOOKUP_URL?: string; NIPOST_API_KEY?: string; WHATSAPP_API_VERSION: string; ZOHO_ACCOUNTS_URL: string; ZOHO_API_DOMAIN: string; ZOHO_BIGIN_MODULE: string; ZOHO_FIELD_MAP_JSON: string; WHATSAPP_TEMPLATE_NAME: string; R2_BUCKET: string; R2_ENDPOINT_URL?: string; R2_ACCESS_KEY_ID?: string; R2_SECRET_ACCESS_KEY?: string; GREENSCAPE_API_KEY?: string; HF_SPACE_TOKEN?: string; API_SERVICE_TOKEN?: string; WHATSAPP_VERIFY_TOKEN?: string; WHATSAPP_APP_SECRET?: string; WHATSAPP_TOKEN?: string; WHATSAPP_ACCESS_TOKEN?: string; WHATSAPP_PHONE_NUMBER_ID?: string; WHATSAPP_PUBLIC_NUMBER?: string; PUBLIC_FARMER_APPLICATIONS_ENABLED?: string; PUBLIC_AGENT_APPLICATIONS_ENABLED?: string; WAITLIST_ENABLED?: string; AGENT_WHATSAPP_INTAKE_ENABLED?: string; EVIDENCE_SUBMISSION_ENABLED?: string; GREENSCAPE_JOBS_ENABLED?: string; BUYER_BATCH_RELEASE_ENABLED?: string; FAC_OPERATIONS_ENABLED?: string; BOA_PAYMENTS_ENABLED?: string; PERFORMANCE_REVIEW_ENABLED?: string; ZOHO_SYNC_ENABLED?: string; NOTIFICATIONS_ENABLED?: string; ZOHO_CLIENT_ID?: string; ZOHO_CLIENT_SECRET?: string; ZOHO_REFRESH_TOKEN?: string } };
 const app = new Hono<Env>();
 const allowedWebOrigins = new Set(['https://faaas-web.pages.dev', 'https://faaas-web-staging.pages.dev', 'http://localhost:4321', 'http://127.0.0.1:4321']);
 app.use('*', cors({ origin: origin => allowedWebOrigins.has(origin) ? origin : '', credentials: true, allowHeaders: ['Authorization', 'Content-Type', 'Idempotency-Key', 'X-Hub-Signature-256', 'X-FAaaS-CSRF'], allowMethods: ['GET', 'POST', 'PATCH', 'OPTIONS'] }));
@@ -55,7 +55,7 @@ async function writeAudit(db: D1Database, user: any, action: string, entityType:
   await db.prepare('INSERT INTO audit_events(id,actor_id,actor_email,action,entity_type,entity_id,summary_json) VALUES(?,?,?,?,?,?,?)')
     .bind(id(), String(user?.id ?? 'unknown'), String(user?.email ?? 'unknown'), action, entityType, entityId, JSON.stringify(summary)).run();
 }
-const featureNames = ['PUBLIC_FARMER_APPLICATIONS_ENABLED','PUBLIC_AGENT_APPLICATIONS_ENABLED','WAITLIST_ENABLED','AGENT_WHATSAPP_INTAKE_ENABLED','EVIDENCE_SUBMISSION_ENABLED','GREENSCAPE_JOBS_ENABLED','BUYER_BATCH_RELEASE_ENABLED','ZOHO_SYNC_ENABLED','NOTIFICATIONS_ENABLED'] as const;
+const featureNames = ['PUBLIC_FARMER_APPLICATIONS_ENABLED','PUBLIC_AGENT_APPLICATIONS_ENABLED','WAITLIST_ENABLED','AGENT_WHATSAPP_INTAKE_ENABLED','EVIDENCE_SUBMISSION_ENABLED','GREENSCAPE_JOBS_ENABLED','BUYER_BATCH_RELEASE_ENABLED','FAC_OPERATIONS_ENABLED','BOA_PAYMENTS_ENABLED','PERFORMANCE_REVIEW_ENABLED','ZOHO_SYNC_ENABLED','NOTIFICATIONS_ENABLED'] as const;
 type FeatureName = typeof featureNames[number];
 async function featureEnabled(env: Env['Bindings'], name: FeatureName): Promise<boolean> {
   try {
@@ -68,15 +68,22 @@ async function featureEnabled(env: Env['Bindings'], name: FeatureName): Promise<
 async function featureStates(env: Env['Bindings']) {
   return Object.fromEntries(await Promise.all(featureNames.map(async name => [name,await featureEnabled(env,name)])));
 }
-async function sendWhatsAppText(env: Env['Bindings'], phoneE164: string, text: string) {
+export async function sendWhatsAppText(env: Env['Bindings'], phoneE164: string, text: string) {
   const accessToken = env.WHATSAPP_ACCESS_TOKEN || env.WHATSAPP_TOKEN;
   if (!accessToken || !env.WHATSAPP_PHONE_NUMBER_ID) throw new Error('whatsapp_outbound_unconfigured');
   const response = await fetch(`https://graph.facebook.com/${env.WHATSAPP_API_VERSION}/${env.WHATSAPP_PHONE_NUMBER_ID}/messages`, {
     method: 'POST', headers: { authorization: `Bearer ${accessToken}`, 'content-type': 'application/json' },
     body: JSON.stringify({ messaging_product: 'whatsapp', recipient_type: 'individual', to: phoneE164.replace('+',''), type: 'text', text: { preview_url: false, body: text.slice(0, 4000) } })
   });
-  if (!response.ok) throw new Error(`whatsapp_send_failed_${response.status}`);
   const result: any = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const providerCode = result?.error?.code;
+    const safeCode = typeof providerCode === 'number' ? `whatsapp_send_failed_${response.status}_${providerCode}` : `whatsapp_send_failed_${response.status}`;
+    const identity = await env.DB.prepare("SELECT agent_id FROM whatsapp_identities WHERE phone_e164=? AND status='linked'").bind(phoneE164).first<any>().catch(() => null);
+    await env.DB.prepare("INSERT INTO whatsapp_outbound_messages(id,provider_message_id,agent_id,phone_e164,purpose,status,error_code) VALUES(?,?,?,?,?,'failed',?)")
+      .bind(id(), null, identity?.agent_id ?? null, phoneE164, 'agent_conversation', safeCode).run().catch(() => {});
+    throw new Error(safeCode);
+  }
   const providerId = result?.messages?.[0]?.id ?? null;
   const identity = await env.DB.prepare("SELECT agent_id FROM whatsapp_identities WHERE phone_e164=? AND status='linked'").bind(phoneE164).first<any>();
   await env.DB.prepare("INSERT INTO whatsapp_outbound_messages(id,provider_message_id,agent_id,phone_e164,purpose,status) VALUES(?,?,?,?,?,'sent')").bind(id(),providerId,identity?.agent_id ?? null,phoneE164,'agent_conversation').run();
@@ -150,6 +157,8 @@ async function sessionUser(c: any) {
   if (agent) return agent;
   const aggregator = await c.env.DB.prepare('SELECT u.id,u.email,\'aggregator\' AS role,u.aggregator_id FROM aggregator_sessions s JOIN aggregator_auth_users u ON u.id=s.user_id WHERE s.token_hash=? AND s.expires_at>? AND u.active=1').bind(tokenHash, now).first();
   if (aggregator) return aggregator;
+  const fac = await c.env.DB.prepare('SELECT u.id,u.email,u.role,u.fac_id FROM fac_sessions s JOIN fac_auth_users u ON u.id=s.user_id JOIN fac_organizations o ON o.id=u.fac_id WHERE s.token_hash=? AND s.expires_at>? AND u.active=1 AND o.status=\'approved\'').bind(tokenHash, now).first();
+  if (fac) return { ...(fac as any), role: 'fac', fac_role: (fac as any).role };
   return null;
 }
 
@@ -178,7 +187,8 @@ app.post('/auth/login', async c => {
   const hqUser = await c.env.DB.prepare('SELECT id,email,role,password_salt,password_hash,NULL AS agent_id FROM app_users WHERE email=? AND active=1').bind(email).first<any>();
   const agentUser = hqUser ? null : await c.env.DB.prepare("SELECT id,email,'agent' AS role,password_salt,password_hash,agent_id FROM agent_auth_users WHERE email=? AND active=1").bind(email).first<any>();
   const aggregatorUser = hqUser || agentUser ? null : await c.env.DB.prepare("SELECT id,email,'aggregator' AS role,password_salt,password_hash,aggregator_id FROM aggregator_auth_users WHERE email=? AND active=1").bind(email).first<any>();
-  const user = hqUser ?? agentUser ?? aggregatorUser;
+  const facUser = hqUser || agentUser || aggregatorUser ? null : await c.env.DB.prepare("SELECT u.id,u.email,'fac' AS role,u.fac_id,u.role AS fac_role,u.password_salt,u.password_hash FROM fac_auth_users u JOIN fac_organizations o ON o.id=u.fac_id WHERE u.email=? COLLATE NOCASE AND u.active=1 AND o.status='approved'").bind(email).first<any>();
+  const user = hqUser ?? agentUser ?? aggregatorUser ?? facUser;
   const valid = await verifyPassword(password, user?.password_salt ?? 'AAAAAAAAAAAAAAAAAAAAAA', user?.password_hash ?? 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA');
   if (!user || !valid) {
     const recentAttempts = attempts?.updated_at && Date.now() - Date.parse(attempts.updated_at) < 60 * 60 * 1000 ? Number(attempts.attempts ?? 0) : 0;
@@ -195,11 +205,12 @@ app.post('/auth/login', async c => {
   const tokenHash = await sha256(token);
   if (user.role === 'agent') await c.env.DB.prepare('INSERT INTO agent_sessions(token_hash,user_id,expires_at) VALUES(?,?,?)').bind(tokenHash, user.id, expires).run();
   else if (user.role === 'aggregator') await c.env.DB.prepare('INSERT INTO aggregator_sessions(token_hash,user_id,expires_at) VALUES(?,?,?)').bind(tokenHash, user.id, expires).run();
+  else if (user.role === 'fac') await c.env.DB.prepare('INSERT INTO fac_sessions(token_hash,user_id,expires_at) VALUES(?,?,?)').bind(tokenHash, user.id, expires).run();
   else await c.env.DB.prepare('INSERT INTO app_sessions(token_hash,user_id,expires_at) VALUES(?,?,?)').bind(tokenHash, user.id, expires).run();
   const cookieName = '__Host-faaas_session';
-  const cookieSession = user.role === 'agent' || (body?.session_mode === 'cookie' && Boolean(cookieName));
+  const cookieSession = user.role === 'agent' || user.role === 'fac' || (body?.session_mode === 'cookie' && Boolean(cookieName));
   if (cookieSession) c.header('Set-Cookie', `${cookieName}=${token}; Path=/; Max-Age=28800; HttpOnly; Secure; SameSite=None`);
-  const account = { id: user.id, email: user.email, role: user.role, agent_id: user.agent_id ?? null, aggregator_id: user.aggregator_id ?? null };
+  const account = { id: user.id, email: user.email, role: user.role, agent_id: user.agent_id ?? null, aggregator_id: user.aggregator_id ?? null, fac_id: user.fac_id ?? null, fac_role: user.fac_role ?? null };
   return cookieSession ? c.json({ expires_at: expires, user: account }) : c.json({ token, expires_at: expires, user: account });
 });
 app.get('/auth/me', async c => {
@@ -218,6 +229,7 @@ app.post('/auth/logout', async c => {
       c.env.DB.prepare('DELETE FROM app_sessions WHERE token_hash=?').bind(tokenHash),
       c.env.DB.prepare('DELETE FROM agent_sessions WHERE token_hash=?').bind(tokenHash),
       c.env.DB.prepare('DELETE FROM aggregator_sessions WHERE token_hash=?').bind(tokenHash),
+      c.env.DB.prepare('DELETE FROM fac_sessions WHERE token_hash=?').bind(tokenHash),
     ]);
   }
   if (cookieName) c.header('Set-Cookie', '__Host-faaas_session=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=None');
@@ -310,6 +322,253 @@ app.post('/v1/aggregators/:aggregator_id/credentials', async c => {
   ]);
   await writeAudit(c.env.DB, user, existing ? 'credentials.reset' : 'credentials.created', 'aggregator', aggregator.id, { email });
   return c.json({ aggregator_id: aggregator.id, email, status: existing ? 'credentials_reset' : 'credentials_created' }, existing ? 200 : 201);
+});
+
+const facRoleNames = new Set(['fac_admin','operations_manager','field_supervisor','storekeeper','aggregation_officer','finance_officer','viewer']);
+const facOrgStatuses = new Set(['draft','submitted','under_review','approved','suspended','rejected']);
+const facPipelineStatuses = new Set(['presented','screening','verified','submitted_to_boa','approved','rejected','waitlisted','withdrawn']);
+const safeStringList = (value: unknown, maxItems = 30, maxLength = 160) => Array.isArray(value)
+  ? value.filter((item): item is string => typeof item === 'string').map(item => item.trim().slice(0,maxLength)).filter(Boolean).slice(0,maxItems)
+  : [];
+
+app.post('/v1/fac-applications', async c => {
+  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({ error:'fac_operations_paused',message:'FAC onboarding is not open yet. Contact FAaaS Main Office.' },503);
+  let body: any;
+  try { body = await c.req.json(); } catch { return c.json({ error:'invalid_json' },400); }
+  const companyName = typeof body?.company_name === 'string' ? body.company_name.trim().slice(0,160) : '';
+  const legalName = typeof body?.legal_name === 'string' ? body.legal_name.trim().slice(0,180) : '';
+  const registrationNumber = typeof body?.registration_number === 'string' ? body.registration_number.trim().slice(0,80) : '';
+  const directors = safeStringList(body?.directors,20,120);
+  const coverage = safeStringList(body?.coverage,100,180);
+  const warehouses = safeStringList(body?.warehouse_points,30,180);
+  const fieldTeam = Array.isArray(body?.field_team) ? body.field_team.filter((item:any) => item && typeof item === 'object').slice(0,100).map((item:any) => ({ name:typeof item.name==='string'?item.name.trim().slice(0,120):'', role:typeof item.role==='string'?item.role.trim().slice(0,80):'', agent_id:typeof item.agent_id==='string'?item.agent_id.trim().slice(0,80):null })) : [];
+  const logistics = body?.logistics_capacity && typeof body.logistics_capacity==='object' && !Array.isArray(body.logistics_capacity) ? body.logistics_capacity : {};
+  const bankInput = body?.bank_readiness && typeof body.bank_readiness==='object' && !Array.isArray(body.bank_readiness) ? body.bank_readiness : {};
+  const bankReadiness = { account_ready:bankInput.account_ready===true, account_name_match:['matched','pending','issue','not_checked'].includes(bankInput.account_name_match)?bankInput.account_name_match:'not_checked', last_four:typeof bankInput.last_four==='string'&&/^\d{4}$/.test(bankInput.last_four)?bankInput.last_four:null };
+  const docs = safeStringList(body?.supporting_documents,30,80).filter((item:string) => ['company_registration','director_id','warehouse','logistics','bank_readiness','boa_accreditation','other'].includes(item));
+  if (!companyName || !legalName || !registrationNumber || !coverage.length) return c.json({ error:'invalid_fac_application',message:'Company name, legal name, registration number, and at least one coverage area are required.' },400);
+  const ip = c.req.header('cf-connecting-ip') ?? 'unknown';
+  const limiterKey = await sha256(`fac-application:${ip}`);
+  const limit = await c.env.DB.prepare(`INSERT INTO agent_application_rate_limits(key,count,window_started_at) VALUES(?,1,?) ON CONFLICT(key) DO UPDATE SET count=CASE WHEN datetime(window_started_at,'+1 hour')<=datetime('now') THEN 1 ELSE count+1 END,window_started_at=CASE WHEN datetime(window_started_at,'+1 hour')<=datetime('now') THEN excluded.window_started_at ELSE window_started_at END RETURNING count`).bind(limiterKey,new Date().toISOString()).first<any>();
+  if (Number(limit?.count ?? 0)>5) return c.json({ error:'too_many_requests',message:'Too many applications from this connection. Try again later.' },429);
+  const organizationId = id(), now = new Date().toISOString();
+  await c.env.DB.prepare(`INSERT INTO fac_organizations(id,company_name,legal_name,registration_number,directors_json,coverage_json,warehouse_points_json,logistics_capacity_json,field_team_json,bank_readiness_json,supporting_documents_json,status,created_at,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,'submitted',?,?)`).bind(organizationId,companyName,legalName,registrationNumber,JSON.stringify(directors),JSON.stringify(coverage),JSON.stringify(warehouses),JSON.stringify(logistics),JSON.stringify(fieldTeam),JSON.stringify(bankReadiness),JSON.stringify(docs),now,now).run();
+  await writeAudit(c.env.DB,{id:'public-fac-application',email:'public-application'},'fac.application_submitted','fac_organization',organizationId,{ status:'submitted' });
+  return c.json({ application_id:organizationId,status:'submitted',message:'Application received for Main Office review.' },201);
+});
+
+app.get('/v1/hq/fac-organizations', async c => {
+  const user = await sessionUser(c);
+  if (!user || user.role!=='hq') return c.json({ error:'unauthorized' },401);
+  const rows = await c.env.DB.prepare(`SELECT id,company_name,legal_name,registration_number,directors_json,coverage_json,warehouse_points_json,logistics_capacity_json,field_team_json,bank_readiness_json,supporting_documents_json,boa_accreditation_status,status,review_reason,created_at,updated_at,reviewed_by,reviewed_at FROM fac_organizations ORDER BY updated_at DESC LIMIT 500`).all<any>();
+  return c.json({ organizations:(rows.results ?? []).map((row:any)=>({ ...row,directors:JSON.parse(row.directors_json||'[]'),coverage:JSON.parse(row.coverage_json||'[]'),warehouse_points:JSON.parse(row.warehouse_points_json||'[]'),logistics_capacity:JSON.parse(row.logistics_capacity_json||'{}'),field_team:JSON.parse(row.field_team_json||'[]'),bank_readiness:JSON.parse(row.bank_readiness_json||'{}'),supporting_documents:JSON.parse(row.supporting_documents_json||'[]') })) });
+});
+
+app.patch('/v1/hq/fac-organizations/:fac_id/status', async c => {
+  const user = await sessionUser(c);
+  if (!user || user.role!=='hq') return c.json({ error:'unauthorized' },401);
+  let body:any; try { body=await c.req.json(); } catch { return c.json({ error:'invalid_json' },400); }
+  const nextStatus = typeof body?.status==='string' ? body.status : '';
+  const reason = typeof body?.reason==='string' ? body.reason.trim().slice(0,500) : '';
+  if (!facOrgStatuses.has(nextStatus)) return c.json({ error:'invalid_status' },400);
+  if (['rejected','suspended'].includes(nextStatus) && reason.length<10) return c.json({ error:'reason_required',message:'Add a reason of at least 10 characters.' },400);
+  const org = await c.env.DB.prepare('SELECT id,status FROM fac_organizations WHERE id=?').bind(c.req.param('fac_id')).first<any>();
+  if (!org) return c.json({ error:'fac_not_found' },404);
+  const transitions:Record<string,string[]> = { draft:['submitted','rejected'],submitted:['under_review','rejected'],under_review:['approved','rejected','submitted'],approved:['suspended'],suspended:['approved','rejected'],rejected:['under_review'] };
+  if (nextStatus!==org.status && !transitions[org.status]?.includes(nextStatus)) return c.json({ error:'invalid_transition',message:`FAC status cannot move from ${org.status} to ${nextStatus}.` },409);
+  const now = new Date().toISOString();
+  await c.env.DB.prepare('UPDATE fac_organizations SET status=?,review_reason=?,reviewed_by=?,reviewed_at=?,updated_at=? WHERE id=?').bind(nextStatus,reason||null,user.id,now,now,org.id).run();
+  await writeAudit(c.env.DB,user,'fac.status_changed','fac_organization',org.id,{ from:org.status,to:nextStatus,reason:reason||null });
+  return c.json({ fac_id:org.id,status:nextStatus });
+});
+
+app.post('/v1/hq/fac-organizations/:fac_id/credentials', async c => {
+  const user = await sessionUser(c);
+  if (!user || user.role!=='hq') return c.json({ error:'unauthorized' },401);
+  let body:any; try { body=await c.req.json(); } catch { return c.json({ error:'invalid_json' },400); }
+  const email = typeof body?.email==='string' ? body.email.trim().toLowerCase() : '';
+  const password = typeof body?.password==='string' ? body.password : '';
+  const role = typeof body?.role==='string' ? body.role : '';
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)||email.length>254||password.length<14||password.length>1024||!facRoleNames.has(role)) return c.json({ error:'invalid_credentials',message:'Enter a valid email, a password with at least 14 characters, and a supported FAC role.' },400);
+  const org = await c.env.DB.prepare('SELECT id,status FROM fac_organizations WHERE id=?').bind(c.req.param('fac_id')).first<any>();
+  if (!org) return c.json({ error:'fac_not_found' },404);
+  if (org.status!=='approved') return c.json({ error:'fac_not_approved',message:'Only an approved FAC can receive portal credentials.' },409);
+  const existing = await c.env.DB.prepare('SELECT id,fac_id FROM fac_auth_users WHERE email=? COLLATE NOCASE').bind(email).first<any>();
+  if (existing && existing.fac_id!==org.id) return c.json({ error:'email_in_use' },409);
+  const salt=crypto.getRandomValues(new Uint8Array(16));
+  const key=await crypto.subtle.importKey('raw',new TextEncoder().encode(password),'PBKDF2',false,['deriveBits']);
+  const hash=new Uint8Array(await crypto.subtle.deriveBits({name:'PBKDF2',hash:'SHA-256',salt,iterations:100000},key,256));
+  const accountId=existing?.id??id();
+  await c.env.DB.batch([
+    c.env.DB.prepare(`INSERT INTO fac_auth_users(id,email,fac_id,role,password_salt,password_hash,active) VALUES(?,?,?,?,?,?,1) ON CONFLICT(email) DO UPDATE SET role=excluded.role,password_salt=excluded.password_salt,password_hash=excluded.password_hash,active=1,updated_at=CURRENT_TIMESTAMP`).bind(accountId,email,org.id,role,toB64Url(salt),toB64Url(hash)),
+    c.env.DB.prepare('DELETE FROM fac_sessions WHERE user_id=?').bind(accountId)
+  ]);
+  await writeAudit(c.env.DB,user,existing?'fac.credentials_reset':'fac.credentials_created','fac_organization',org.id,{ email,role });
+  return c.json({ fac_id:org.id,email,role,status:existing?'credentials_reset':'credentials_created' },existing?200:201);
+});
+
+app.get('/v1/hq/fac-cohorts', async c => {
+  const user=await sessionUser(c); if (!user||user.role!=='hq') return c.json({ error:'unauthorized' },401);
+  const facId=c.req.query('fac_id');
+  const rows=facId
+    ? await c.env.DB.prepare('SELECT * FROM fac_cohorts WHERE fac_id=? ORDER BY updated_at DESC LIMIT 500').bind(facId).all<any>()
+    : await c.env.DB.prepare('SELECT * FROM fac_cohorts ORDER BY updated_at DESC LIMIT 500').all<any>();
+  return c.json({ cohorts:(rows.results??[]).map((row:any)=>({ ...row,communities:JSON.parse(row.communities_json||'[]'),input_package:JSON.parse(row.input_package_json||'{}'),approved_fees:JSON.parse(row.approved_fees_json||'[]'),eligible_sale_routes:JSON.parse(row.eligible_sale_routes_json||'[]'),aggregation_centres:JSON.parse(row.aggregation_centres_json||'[]') })) });
+});
+
+app.get('/v1/hq/fac-pipeline', async c => {
+  const user=await sessionUser(c); if (!user||user.role!=='hq') return c.json({error:'unauthorized'},401);
+  const facId=c.req.query('fac_id');
+  const rows=facId
+    ? await c.env.DB.prepare('SELECT p.id,p.fac_id,p.cohort_id,p.farmer_id,p.profile_json,p.presentation_source,p.afan_chapter,p.presenting_officer,p.agent_id,p.proposed_hectares,p.agreement_status,p.consent_status,p.status,p.verification_status,p.duplicate_flags_json,p.boa_decision_reference,p.review_reason,p.created_at,c.programme_name,c.crop FROM fac_farmer_pipeline p JOIN fac_cohorts c ON c.id=p.cohort_id WHERE p.fac_id=? ORDER BY p.updated_at DESC LIMIT 500').bind(facId).all<any>()
+    : await c.env.DB.prepare('SELECT p.id,p.fac_id,p.cohort_id,p.farmer_id,p.profile_json,p.presentation_source,p.afan_chapter,p.presenting_officer,p.agent_id,p.proposed_hectares,p.agreement_status,p.consent_status,p.status,p.verification_status,p.duplicate_flags_json,p.boa_decision_reference,p.review_reason,p.created_at,c.programme_name,c.crop FROM fac_farmer_pipeline p JOIN fac_cohorts c ON c.id=p.cohort_id ORDER BY p.updated_at DESC LIMIT 500').all<any>();
+  return c.json({pipeline:(rows.results??[]).map((row:any)=>({...row,profile:JSON.parse(row.profile_json||'{}'),duplicate_flags:JSON.parse(row.duplicate_flags_json||'[]')}))});
+});
+
+app.get('/v1/hq/fac-allocations', async c => {
+  const user=await sessionUser(c); if (!user||user.role!=='hq') return c.json({error:'unauthorized'},401);
+  const facId=c.req.query('fac_id');
+  const rows=facId
+    ? await c.env.DB.prepare('SELECT * FROM fac_allocations WHERE fac_id=? ORDER BY updated_at DESC LIMIT 500').bind(facId).all<any>()
+    : await c.env.DB.prepare('SELECT * FROM fac_allocations ORDER BY updated_at DESC LIMIT 500').all<any>();
+  return c.json({allocations:(rows.results??[]).map((row:any)=>({...row,input_package:JSON.parse(row.input_package_json||'{}'),conditions:JSON.parse(row.conditions_json||'[]')}))});
+});
+
+app.post('/v1/hq/fac-cohorts', async c => {
+  const user=await sessionUser(c); if (!user||user.role!=='hq') return c.json({ error:'unauthorized' },401);
+  let body:any; try { body=await c.req.json(); } catch { return c.json({ error:'invalid_json' },400); }
+  const facId=typeof body?.fac_id==='string'?body.fac_id:'';
+  const programme=typeof body?.programme_name==='string'?body.programme_name.trim().slice(0,160):'';
+  const season=typeof body?.season==='string'?body.season.trim().slice(0,80):'';
+  const crop=typeof body?.crop==='string'?body.crop.trim().slice(0,80):'';
+  const termsVersion=typeof body?.terms_version==='string'?body.terms_version.trim().slice(0,80):'';
+  const farmers=Number(body?.farmer_target??0), hectares=Number(body?.hectare_target??0);
+  const gmp=body?.gmp_eligible===true, floor=body?.gmp_floor_price==null||body.gmp_floor_price===''?null:Number(body.gmp_floor_price);
+  const interest=body?.interest_rate==null||body.interest_rate===''?null:Number(body.interest_rate);
+  if (!facId||!programme||!season||!crop||!termsVersion||!Number.isInteger(farmers)||farmers<0||!Number.isFinite(hectares)||hectares<0||(interest!==null&&(!Number.isFinite(interest)||interest<0))||(gmp&&(!Number.isFinite(floor)||floor!<=0))) return c.json({ error:'invalid_cohort',message:'Programme, season, crop, terms version, and valid farmer/hectare targets are required. A GMP price is required only when eligibility is confirmed.' },400);
+  const org=await c.env.DB.prepare("SELECT id,status FROM fac_organizations WHERE id=? AND status='approved'").bind(facId).first<any>();
+  if (!org) return c.json({ error:'approved_fac_required' },409);
+  const cohortId=id();
+  await c.env.DB.prepare(`INSERT INTO fac_cohorts(id,fac_id,programme_name,season,crop,communities_json,farmer_target,hectare_target,input_package_json,interest_rate,approved_fees_json,repayment_due_date,eligible_sale_routes_json,gmp_eligible,gmp_floor_price,aggregation_centres_json,settlement_route,terms_version,boa_approval_reference,status,created_by)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'draft',?)`).bind(cohortId,facId,programme,season,crop,JSON.stringify(safeStringList(body?.communities,100,180)),farmers,hectares,JSON.stringify(body?.input_package&&typeof body.input_package==='object'&&!Array.isArray(body.input_package)?body.input_package:{}),interest,JSON.stringify(Array.isArray(body?.approved_fees)?body.approved_fees:[]),typeof body?.repayment_due_date==='string'?body.repayment_due_date:null,JSON.stringify(safeStringList(body?.eligible_sale_routes,20,80)),gmp?1:0,gmp?floor:null,JSON.stringify(safeStringList(body?.aggregation_centres,30,180)),typeof body?.settlement_route==='string'?body.settlement_route.slice(0,80):null,termsVersion,typeof body?.boa_approval_reference==='string'?body.boa_approval_reference.slice(0,120):null,user.id).run();
+  await writeAudit(c.env.DB,user,'fac.cohort_created','fac_cohort',cohortId,{ fac_id:facId,season,crop,terms_version:termsVersion,gmp_eligible:gmp });
+  return c.json({ cohort_id:cohortId,status:'draft' },201);
+});
+
+app.patch('/v1/hq/fac-cohorts/:cohort_id/status', async c => {
+  const user=await sessionUser(c); if (!user||user.role!=='hq') return c.json({ error:'unauthorized' },401);
+  let body:any; try { body=await c.req.json(); } catch { return c.json({ error:'invalid_json' },400); }
+  if (!['draft','active','paused','closed'].includes(body?.status)) return c.json({ error:'invalid_status' },400);
+  const cohort=await c.env.DB.prepare('SELECT id,fac_id,status FROM fac_cohorts WHERE id=?').bind(c.req.param('cohort_id')).first<any>();
+  if (!cohort) return c.json({ error:'cohort_not_found' },404);
+  if (cohort.status==='closed'&&body.status!=='closed') return c.json({ error:'cohort_closed' },409);
+  if (body.status==='active') {
+    const org=await c.env.DB.prepare("SELECT id FROM fac_organizations WHERE id=? AND status='approved'").bind(cohort.fac_id).first<any>();
+    if (!org) return c.json({ error:'approved_fac_required' },409);
+  }
+  await c.env.DB.prepare('UPDATE fac_cohorts SET status=?,updated_at=CURRENT_TIMESTAMP WHERE id=?').bind(body.status,cohort.id).run();
+  await writeAudit(c.env.DB,user,'fac.cohort_status_changed','fac_cohort',cohort.id,{from:cohort.status,to:body.status});
+  return c.json({cohort_id:cohort.id,status:body.status});
+});
+
+app.get('/fac/dashboard', async c => {
+  const user=await sessionUser(c);
+  if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
+  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused',message:'FAC operations access is paused by Main Office.'},503);
+  const org=await c.env.DB.prepare("SELECT id,company_name,legal_name,status,boa_accreditation_status,coverage_json FROM fac_organizations WHERE id=? AND status='approved'").bind(user.fac_id).first<any>();
+  if (!org) return c.json({error:'fac_not_approved'},403);
+  const [cohortRows,pipelineRows,allocationRows]=await Promise.all([
+    c.env.DB.prepare('SELECT id,programme_name,season,crop,communities_json,farmer_target,hectare_target,status,terms_version,gmp_eligible,gmp_floor_price,repayment_due_date FROM fac_cohorts WHERE fac_id=? ORDER BY updated_at DESC LIMIT 200').bind(user.fac_id).all<any>(),
+    c.env.DB.prepare(`SELECT id,cohort_id,farmer_id,profile_json,presentation_source,afan_chapter,presenting_officer,agent_id,proposed_hectares,agreement_status,consent_status,status,verification_status,duplicate_flags_json,boa_decision_reference,created_at,updated_at FROM fac_farmer_pipeline WHERE fac_id=? ORDER BY updated_at DESC LIMIT 500`).bind(user.fac_id).all<any>(),
+    c.env.DB.prepare(`SELECT a.id,a.cohort_id,a.pipeline_id,a.approved_hectares,a.financing_value,a.repayment_obligation,a.repayment_due_date,a.boa_approval_reference,a.conditions_json,a.status,c.programme_name,c.crop FROM fac_allocations a JOIN fac_cohorts c ON c.id=a.cohort_id WHERE a.fac_id=? ORDER BY a.updated_at DESC LIMIT 500`).bind(user.fac_id).all<any>()
+  ]);
+  const cohorts=(cohortRows.results??[]).map((row:any)=>({...row,communities:JSON.parse(row.communities_json||'[]')}));
+  const pipeline=(pipelineRows.results??[]).map((row:any)=>({...row,profile:JSON.parse(row.profile_json||'{}'),duplicate_flags:JSON.parse(row.duplicate_flags_json||'[]')}));
+  const allocations=allocationRows.results??[];
+  const approved=pipeline.filter((row:any)=>row.status==='approved').length;
+  const verified=pipeline.filter((row:any)=>row.verification_status==='accepted').length;
+  const declaredHectares=pipeline.reduce((sum:number,row:any)=>sum+Number(row.proposed_hectares||0),0);
+  const allocatedHectares=allocations.filter((row:any)=>row.status==='approved').reduce((sum:number,row:any)=>sum+Number(row.approved_hectares||0),0);
+  return c.json({ organization:{id:org.id,company_name:org.company_name,legal_name:org.legal_name,status:org.status,boa_accreditation_status:org.boa_accreditation_status,coverage:JSON.parse(org.coverage_json||'[]')},fac_role:user.fac_role,cohorts,pipeline,allocations,summary:{farmers_presented:pipeline.length,farmers_verified:verified,farmers_approved:approved,declared_hectares:declaredHectares,allocated_hectares:allocatedHectares} });
+});
+
+app.post('/fac/cohorts/:cohort_id/farmers', async c => {
+  const user=await sessionUser(c);
+  if (!user||user.role!=='fac'||!user.fac_id) return c.json({error:'unauthorized'},401);
+  if (!(await featureEnabled(c.env,'FAC_OPERATIONS_ENABLED'))) return c.json({error:'fac_operations_paused'},503);
+  if (!['fac_admin','operations_manager','field_supervisor'].includes(String(user.fac_role))) return c.json({error:'forbidden'},403);
+  let body:any; try { body=await c.req.json(); } catch { return c.json({error:'invalid_json'},400); }
+  const cohort=await c.env.DB.prepare("SELECT id,fac_id,status FROM fac_cohorts WHERE id=? AND fac_id=?").bind(c.req.param('cohort_id'),user.fac_id).first<any>();
+  if (!cohort||cohort.status!=='active') return c.json({error:'active_cohort_not_found'},404);
+  const profileInput=body?.profile&&typeof body.profile==='object'&&!Array.isArray(body.profile)?body.profile:{};
+  const name=typeof profileInput.name==='string'?profileInput.name.trim().slice(0,120):'';
+  const phone=typeof profileInput.phone==='string'?canonicalPhone(profileInput.phone):'';
+  const community=typeof profileInput.community==='string'?profileInput.community.trim().slice(0,120):'';
+  const crop=typeof profileInput.crop==='string'?profileInput.crop.trim().slice(0,80):'';
+  const hectares=Number(body?.proposed_hectares);
+  const source=typeof body?.presentation_source==='string'?body.presentation_source:'';
+  const agreement=['verbal','written','pending'].includes(body?.agreement_status)?body.agreement_status:'pending';
+  const consent=body?.consent_confirmed===true;
+  const afanChapter=typeof body?.afan_chapter==='string'?body.afan_chapter.trim().slice(0,120):'';
+  const presentingOfficer=typeof body?.presenting_officer==='string'?body.presenting_officer.trim().slice(0,120):'';
+  if (!name||!phone||!community||!crop||!Number.isFinite(hectares)||hectares<=0||!['afan','agent','fac','main_office','import'].includes(source)||(source==='afan'&&(!afanChapter||!presentingOfficer))) return c.json({error:'invalid_farmer_presentation',message:'Name, valid phone, community, crop, proposed hectares, presentation source, and AFAN chapter/officer where applicable are required.'},400);
+  const lga=typeof profileInput.lga==='string'?profileInput.lga.trim().slice(0,100):'';
+  const duplicatePhone=await c.env.DB.prepare('SELECT id FROM farmers WHERE phone=? COLLATE NOCASE LIMIT 1').bind(phone).first<any>();
+  const duplicateProfile=await c.env.DB.prepare('SELECT id FROM farmers WHERE lower(name)=lower(?) AND lower(community)=lower(?) LIMIT 1').bind(name,community).first<any>();
+  const flags=[...(duplicatePhone?['phone_match']:[]),...(duplicateProfile?['name_community_match']:[])];
+  const pipelineId=id();
+  await c.env.DB.prepare(`INSERT INTO fac_farmer_pipeline(id,fac_id,cohort_id,profile_json,presentation_source,afan_chapter,presenting_officer,agent_id,proposed_hectares,agreement_status,consent_status,status,verification_status,duplicate_flags_json,created_by)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,'presented','not_started',?,?)`).bind(pipelineId,user.fac_id,cohort.id,JSON.stringify({name,phone,community,lga,crop}),source,source==='afan'?afanChapter:null,source==='afan'?presentingOfficer:null,typeof body?.agent_id==='string'?body.agent_id:null,hectares,agreement,consent?'confirmed':'pending',JSON.stringify(flags),user.id).run();
+  await writeAudit(c.env.DB,user,'fac.farmer_presented','fac_farmer_pipeline',pipelineId,{fac_id:user.fac_id,cohort_id:cohort.id,source,duplicate_flags:flags});
+  return c.json({pipeline_id:pipelineId,status:'presented',duplicate_review_required:flags.length>0},201);
+});
+
+app.patch('/v1/hq/fac-pipeline/:pipeline_id', async c => {
+  const user=await sessionUser(c); if (!user||user.role!=='hq') return c.json({error:'unauthorized'},401);
+  let body:any; try { body=await c.req.json(); } catch { return c.json({error:'invalid_json'},400); }
+  const pipeline=await c.env.DB.prepare('SELECT id,fac_id,cohort_id,farmer_id,status,verification_status,consent_status,proposed_hectares FROM fac_farmer_pipeline WHERE id=?').bind(c.req.param('pipeline_id')).first<any>();
+  if (!pipeline) return c.json({error:'pipeline_not_found'},404);
+  const nextStatus=typeof body?.status==='string'?body.status:pipeline.status;
+  if (!facPipelineStatuses.has(nextStatus)) return c.json({error:'invalid_status'},400);
+  const decisionRef=typeof body?.boa_decision_reference==='string'?body.boa_decision_reference.trim().slice(0,120):null;
+  const transitions:Record<string,string[]>={presented:['screening','waitlisted','withdrawn'],screening:['verified','rejected','waitlisted','withdrawn'],verified:['submitted_to_boa','rejected','withdrawn'],submitted_to_boa:['approved','rejected','waitlisted'],approved:[],rejected:['screening'],waitlisted:['screening','withdrawn'],withdrawn:[]};
+  if (nextStatus!==pipeline.status&&!transitions[pipeline.status]?.includes(nextStatus)) return c.json({error:'invalid_transition',message:`Farmer pipeline cannot move from ${pipeline.status} to ${nextStatus}.`},409);
+  if (nextStatus==='approved'&&(!decisionRef||pipeline.status!=='submitted_to_boa')) return c.json({error:'boa_reference_required',message:'Record the external BOA approval reference after the farmer has been submitted to BOA.'},422);
+  const linkFarmerId=typeof body?.farmer_id==='string'?body.farmer_id:null;
+  if (linkFarmerId&&!await c.env.DB.prepare('SELECT id FROM farmers WHERE id=?').bind(linkFarmerId).first<any>()) return c.json({error:'farmer_not_found'},404);
+  const reason=typeof body?.reason==='string'?body.reason.trim().slice(0,500):'';
+  if (['rejected','withdrawn','waitlisted'].includes(nextStatus)&&reason.length<10) return c.json({error:'reason_required'},400);
+  const targetFarmerId=linkFarmerId??pipeline.farmer_id;
+  let verificationStatus=pipeline.verification_status;
+  if (nextStatus==='verified') {
+    const card=targetFarmerId?await c.env.DB.prepare('SELECT plot_id FROM farm_record_cards WHERE farmer_id=? LIMIT 1').bind(targetFarmerId).first<any>():null;
+    if (!card) return c.json({error:'farm_verification_required',message:'Link a farmer record with an accepted Main Office Farm Record Card before marking verification complete.'},422);
+    verificationStatus='accepted';
+  }
+  if (['submitted_to_boa','approved'].includes(nextStatus)&&pipeline.consent_status!=='confirmed') return c.json({error:'farmer_consent_required',message:'Confirmed farmer consent is required before sharing a record with BOA.'},422);
+  await c.env.DB.prepare(`UPDATE fac_farmer_pipeline SET status=?,farmer_id=COALESCE(?,farmer_id),boa_decision_reference=COALESCE(?,boa_decision_reference),verification_status=?,review_reason=?,reviewed_by=?,reviewed_at=CURRENT_TIMESTAMP,updated_at=CURRENT_TIMESTAMP WHERE id=?`).bind(nextStatus,linkFarmerId,decisionRef,verificationStatus,reason||null,user.id,pipeline.id).run();
+  await writeAudit(c.env.DB,user,'fac.pipeline_status_changed','fac_farmer_pipeline',pipeline.id,{from:pipeline.status,to:nextStatus,reason:reason||null,boa_decision_reference:decisionRef});
+  return c.json({pipeline_id:pipeline.id,status:nextStatus});
+});
+
+app.post('/v1/hq/fac-allocations', async c => {
+  const user=await sessionUser(c); if (!user||user.role!=='hq') return c.json({error:'unauthorized'},401);
+  let body:any; try { body=await c.req.json(); } catch { return c.json({error:'invalid_json'},400); }
+  const pipelineId=typeof body?.pipeline_id==='string'?body.pipeline_id:'';
+  const approvedHa=Number(body?.approved_hectares), financing=Number(body?.financing_value??0), obligation=Number(body?.repayment_obligation??0);
+  const reference=typeof body?.boa_approval_reference==='string'?body.boa_approval_reference.trim().slice(0,120):'';
+  if (!pipelineId||!Number.isFinite(approvedHa)||approvedHa<=0||!Number.isFinite(financing)||financing<0||!Number.isFinite(obligation)||obligation<0||!reference) return c.json({error:'invalid_allocation',message:'A BOA approval reference and valid approved area, financing, and obligation values are required.'},400);
+  const pipeline=await c.env.DB.prepare(`SELECT p.id,p.fac_id,p.cohort_id,p.status,p.proposed_hectares,p.boa_decision_reference,c.status AS cohort_status,o.status AS fac_status FROM fac_farmer_pipeline p JOIN fac_cohorts c ON c.id=p.cohort_id AND c.fac_id=p.fac_id JOIN fac_organizations o ON o.id=p.fac_id WHERE p.id=?`).bind(pipelineId).first<any>();
+  if (!pipeline) return c.json({error:'pipeline_not_found'},404);
+  if (pipeline.status!=='approved'||pipeline.fac_status!=='approved') return c.json({error:'approval_required',message:'The FAC and farmer must be approved before creating an allocation.'},409);
+  if (pipeline.cohort_status==='closed'||approvedHa>Number(pipeline.proposed_hectares)) return c.json({error:'allocation_out_of_bounds',message:'Approved hectares cannot exceed the proposed area and the cohort must be open.'},422);
+  if (pipeline.boa_decision_reference!==reference) return c.json({error:'boa_reference_mismatch',message:'Use the BOA reference recorded on the farmer approval.'},409);
+  const allocationId=id();
+  await c.env.DB.prepare(`INSERT INTO fac_allocations(id,fac_id,cohort_id,pipeline_id,approved_hectares,input_package_json,financing_value,repayment_obligation,repayment_due_date,boa_approval_reference,conditions_json,status,created_by,approved_by)
+    VALUES(?,?,?,?,?,?,?,?,?,?,?,'approved',?,?)`).bind(allocationId,pipeline.fac_id,pipeline.cohort_id,pipelineId,approvedHa,JSON.stringify(body?.input_package&&typeof body.input_package==='object'?body.input_package:{}),financing,obligation,typeof body?.repayment_due_date==='string'?body.repayment_due_date:null,reference,JSON.stringify(safeStringList(body?.conditions,50,240)),user.id,user.id).run();
+  await writeAudit(c.env.DB,user,'fac.allocation_approved','fac_allocation',allocationId,{fac_id:pipeline.fac_id,cohort_id:pipeline.cohort_id,pipeline_id:pipelineId,approved_hectares:approvedHa,boa_approval_reference:reference});
+  return c.json({allocation_id:allocationId,status:'approved'},201);
 });
 
 app.get('/aggregator/dashboard', async c => {
@@ -2193,12 +2452,15 @@ export default {
         else if (consumer === 'zoho') await consumeZoho(msg, env);
         else throw new Error(`unknown_queue:${batch.queue}`);
         msg.ack();
-      } catch {
+      } catch (error) {
         const consumer = queueConsumerFor(batch.queue);
         if (consumer === 'whatsapp' && msg.body?.type === 'whatsapp_inbound') {
           const terminal = msg.attempts >= 3;
-          await env.DB.prepare("UPDATE whatsapp_messages SET status=?,retry_count=retry_count+1,error_code='processing_failed',updated_at=CURRENT_TIMESTAMP WHERE wa_message_id=? AND status='processing'")
-            .bind(terminal ? 'quarantined' : 'failed', msg.body.message_id).run().catch(() => {});
+          const errorCode = error instanceof Error
+            ? (error.message.match(/^[a-zA-Z0-9_.:-]{1,80}$/)?.[0] ?? 'processing_failed')
+            : 'processing_failed';
+          await env.DB.prepare("UPDATE whatsapp_messages SET status=?,retry_count=retry_count+1,error_code=?,updated_at=CURRENT_TIMESTAMP WHERE wa_message_id=? AND status='processing'")
+            .bind(terminal ? 'quarantined' : 'failed', errorCode, msg.body.message_id).run().catch(() => {});
           if (terminal) msg.ack();
           else msg.retry();
         } else {
